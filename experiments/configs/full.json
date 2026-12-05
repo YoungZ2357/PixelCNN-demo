@@ -1,0 +1,10 @@
+{
+  "control_determinism": {"n_images": 10, "seeds": 2, "f64_cases": 6, "js_cases": 6, "jac_images": 5,
+                          "out": "experiments/results/control_determinism.json"},
+  "train_classifier": {"epochs": 8, "out": "experiments/results/classifier"},
+  "run_grid": {"n_images": 100, "seeds": 5, "split": 14, "temperature": 1.0, "batch": 1100,
+               "classifier": "experiments/results/classifier/model.pt",
+               "out": "experiments/results/grid", "csv": true},
+  "summarize": {"run": "experiments/results/grid"},
+  "export_demo_samples": {"run": "experiments/results/grid", "per_cond": 6}
+}

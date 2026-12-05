@@ -1,0 +1,7 @@
+# Everything under results/ is regenerable and mostly large; only the small, shareable outputs
+# of the full grid run are tracked: the summary (charts + JSON) and the demo sample set.
+results/*
+!results/grid/
+results/grid/*
+!results/grid/summary/
+!results/grid/demo_samples/

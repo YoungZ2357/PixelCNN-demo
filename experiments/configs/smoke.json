@@ -1,0 +1,9 @@
+{
+  "control_determinism": {"n_images": 4, "seeds": 1, "f64_cases": 2, "js_cases": 2, "jac_images": 2,
+                          "out": "experiments/results/smoke/control_determinism.json"},
+  "train_classifier": {"epochs": 1, "max_steps": 60, "out": "experiments/results/smoke/classifier"},
+  "run_grid": {"n_images": 4, "seeds": 2, "classifier": "experiments/results/smoke/classifier/model.pt",
+               "out": "experiments/results/smoke/grid", "csv": true},
+  "summarize": {"run": "experiments/results/smoke/grid"},
+  "export_demo_samples": {"run": "experiments/results/smoke/grid", "per_cond": 3}
+}
