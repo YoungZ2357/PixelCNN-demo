@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const dir = process.argv[2];
-const { Net, MaskedNet, logitsOf, sampler, receptiveField } = await import(pathToFileURL(join(dir, "engine.mjs")).href);
+const { Net, MaskedNet, logitsOf, sampler, receptiveField, kernelSlice } = await import(pathToFileURL(join(dir, "engine.mjs")).href);
 const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
 const fx = JSON.parse(readFileSync(join(dir, "fixtures.json"), "utf8"));
 const load = (path) => { const b = readFileSync(join(dir, path)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); };
@@ -31,9 +31,10 @@ function modelChecks(net, f, name) {
 }
 modelChecks(net, fx, "gated");
 
+let mnet = null;
 if (fx.masked) {
   const m = manifest.masked, c = m.config, b = fx.masked.blind, t = b.r * 28 + b.c;
-  const mnet = new MaskedNet(m, load(m.weights), manifest.dtype, manifest.null_class);
+  mnet = new MaskedNet(m, load(m.weights), manifest.dtype, manifest.null_class);
   modelChecks(mnet, fx.masked, "masked");
   const rf = receptiveField("original", c.layers, 28, 28, b.r, b.c, c.k, c.k_first);
   const blind = new Set(b.blind);
@@ -51,6 +52,21 @@ if (fx.masked) {
   let out = 0;
   for (let q = 0; q < t; q++) out += !grf[q];
   check(out === 0, `gated: ${out} earlier pixels out of reach of (${b.r},${b.c})`);
+}
+
+{
+  const byArch = {};
+  for (const f of fx.kernels) {
+    const L = (f.arch === "gated" ? net : mnet).layers[f.layer], k = kernelSlice(L[f.conv], f.o, f.ci);
+    let worst = k.length === f.w.length ? 0 : Infinity;
+    for (let q = 0; q < f.w.length; q++) worst = Math.max(worst, Math.abs(k[q] - f.w[q]));
+    const a = (byArch[f.arch] ||= { n: 0, worst: 0 });
+    a.n++;
+    a.worst = Math.max(a.worst, worst);
+  }
+  for (const [arch, a] of Object.entries(byArch)) {
+    check(a.worst === 0, `kernels, ${arch}: ${a.n} W[o, ci] slices, max |JS - torch| = ${a.worst}`);
+  }
 }
 
 const byKind = {};

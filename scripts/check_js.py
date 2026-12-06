@@ -11,6 +11,8 @@
 4. with a MaskedPixelCNN run: its logits and sampling, as in 1 and 2, and the blind spot: flipping
    every pixel in the blind spot of a target pixel leaves that pixel's logit unchanged, in PyTorch
    and, bit for bit, in JS (tab 1 relies on that).
+5. kernels: the kernels tab 4 shows (kernelSlice) equal PyTorch's weight tensors exactly,
+   W[o, ci] of every spatial conv for a few (o, ci), and weight * mask for the masked convs.
 """
 import argparse
 import json
@@ -113,6 +115,22 @@ def blind_fixture(model, img, y):
             "blind": blind, "torch_delta": abs(a[t] - b[t]).item(), "logits": b.tolist()}
 
 
+def kernel_fixtures(model, masked):
+    """W[o, ci] (kh x kw, flattened) of every spatial conv, for a few (o, ci)."""
+    cases = []
+    for l, L in enumerate(model.layers):
+        for name in ("v", "h"):
+            w = getattr(L, name).conv.weight
+            for o, ci in ((0, 0), (w.shape[0] - 1, w.shape[1] - 1), (w.shape[0] // 2 + 3, w.shape[1] // 3)):
+                cases.append({"arch": "gated", "layer": l, "conv": name, "o": o, "ci": ci, "w": w[o, ci].flatten().tolist()})
+    if masked is not None:
+        for l, L in enumerate(masked.layers):
+            w = L.conv.weight * L.conv.mask
+            for o, ci in ((0, 0), (w.shape[0] - 1, w.shape[1] - 1)):
+                cases.append({"arch": "masked", "layer": l, "conv": "conv", "o": o, "ci": ci, "w": w[o, ci].flatten().tolist()})
+    return cases
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--run", default=str(ROOT / "runs" / "gated"))
@@ -140,6 +158,8 @@ def main():
               f"torch logit by {b['torch_delta']:.1e}")
     else:
         print(f"no {args.masked_run}/model.pt: skipping the MaskedPixelCNN checks")
+
+    fixtures["kernels"] = kernel_fixtures(model, masked)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)

@@ -76,8 +76,30 @@ function causalConv(P, s, keep = null) {
       }
     }
   }
-  return { cin: s.cin, cout: s.cout, taps, w: w.slice(0, taps.length * s.cin * s.cout),
-           b: P.slice(s.b, s.b + s.cout) };
+  return { cin: s.cin, cout: s.cout, kh: s.kh, kw: s.kw, dy: s.dy, dx: s.dx, mask: s.mask || null,
+           taps, w: w.slice(0, taps.length * s.cin * s.cout), b: P.slice(s.b, s.b + s.cout) };
+}
+
+/** W[o, ci] of a spatial conv as PyTorch stores it: kh x kw, row-major; 0 where a mask drops the tap. */
+export function kernelSlice(cv, o, ci) {
+  const out = new Float32Array(cv.kh * cv.kw);
+  cv.taps.forEach(([di, dj], t) => { out[(di - cv.dy) * cv.kw + dj - cv.dx] = cv.w[(t * cv.cin + ci) * cv.cout + o]; });
+  return out;
+}
+
+/** ||W[o, :, i, j]||₂ per tap, kh x kw (o = null: over every output channel as well). */
+export function tapNorms(cv, o = null) {
+  const out = new Float32Array(cv.kh * cv.kw);
+  cv.taps.forEach(([di, dj], t) => {
+    let s2 = 0;
+    for (let ci = 0; ci < cv.cin; ci++) {
+      const base = (t * cv.cin + ci) * cv.cout;
+      if (o == null) for (let q = 0; q < cv.cout; q++) s2 += cv.w[base + q] ** 2;
+      else s2 += cv.w[base + o] ** 2;
+    }
+    out[(di - cv.dy) * cv.kw + dj - cv.dx] = Math.sqrt(s2);
+  });
+  return out;
 }
 
 /** PixelCNN raster mask: rows above, and the current row to the left (mask B: and the centre). */
@@ -91,7 +113,7 @@ function conv1x1(P, s) {
   return { cin: s.cin, cout: s.cout, w, b: P.slice(s.b, s.b + s.cout) };
 }
 
-function embedding(P, s) { return { dim: s.dim, w: P.slice(s.w, s.w + s.n * s.dim) }; }
+function embedding(P, s) { return { n: s.n, dim: s.dim, w: P.slice(s.w, s.w + s.n * s.dim) }; }
 
 // acc[0..cout) += W^T a for a 1x1 conv / one tap; a is read from `src` at offset `off`.
 function matvecAdd(acc, src, off, cin, cout, w, woff) {
@@ -1286,16 +1308,290 @@ function inpaintingTab(root, net, examples) {
   return { el, stop, start, set(o) { stop(); Object.assign(st, o); keepSeg.set(st.keep); classSeg.set(st.y); reset(); } };
 }
 
+// ------------------------------------------------------------------ tab 4: kernels in code
+// Every learned tensor of one layer, as model.py builds it: which module, its weight shape, where
+// the kernel sits relative to the output pixel, and the trained values (from the bundle).
+const KWIN = { r0: -4, r1: 3, c0: -4, c1: 4, cell: 15 };
+const POS_RGB = [214, 71, 59], NEG_RGB = [42, 120, 214], SEQ_RGB = [232, 89, 12];
+
+function heatColor(v, scale, dark, signed = true) {
+  const base = dark ? [30, 33, 38] : [247, 247, 247];
+  const t = Math.max(-1, Math.min(1, scale ? v / scale : 0)), a = Math.abs(t);
+  const to = !signed ? SEQ_RGB : t >= 0 ? POS_RGB : NEG_RGB;
+  return `rgb(${base.map((b, i) => Math.round(b + (to[i] - b) * a)).join(",")})`;
+}
+const maxAbs = (a) => { let m = 0; for (const v of a) m = Math.max(m, Math.abs(v)); return m; };
+/** Colour scale for many values: the 98th percentile of |v|, so a few outliers do not wash it out. */
+const robustScale = (a) => {
+  const s = Float32Array.from(a, Math.abs).sort();
+  return s.length ? s[Math.min(s.length - 1, Math.floor(0.98 * s.length))] || maxAbs(a) : 0;
+};
+const num = (v) => (Math.abs(v) < 5e-4 ? "0" : v.toFixed(Math.abs(v) >= 10 ? 1 : 2));
+const shape = (dims) => `[${dims.join(", ")}]`;
+
+/** Paint rows x cols values onto a canvas, `px` canvas pixels per value. */
+function matrixCanvas(vals, rows, cols, px, dark, signed = true) {
+  const cv = h("canvas", { class: "pc-k-matrix", width: cols * px, height: rows * px });
+  const ctx = cv.getContext("2d"), sc = robustScale(vals);
+  for (let i = 0; i < rows; i++) for (let j = 0; j < cols; j++) {
+    ctx.fillStyle = heatColor(vals[i * cols + j], sc, dark, signed);
+    ctx.fillRect(j * px, i * px, px, px);
+  }
+  return { cv, scale: sc };
+}
+
+function kernelsTab(root) {
+  const st = { arch: "gated", layer: 0, sel: {} };   // sel[cardKey] = {o, ci, view}
+  let nets = { masked: null, gated: null };
+  const dark = () => root.classList.contains("pc-dark");
+  const archSeg = seg([["masked", "PixelCNN"], ["gated", "Gated PixelCNN"]], st.arch, (v) => { st.arch = v; draw(); });
+  const layerVal = h("span", { class: "pc-value" });
+  const layerSlider = h("input", { type: "range", min: "1", max: "12", step: "1", value: "1", class: "pc-slider",
+                                   "aria-label": "layer", oninput: () => { st.layer = +layerSlider.value - 1; draw(); } });
+  const overview = h("div", { class: "pc-k-overview" });
+  const cards = h("div", { class: "pc-k-cards" });
+  const note = h("p", { class: "pc-small pc-explain" });
+
+  // ---------------------------------------------------------------- placement diagram
+  /** Where a kernel sits relative to the output pixel (accent): used taps tinted by their weight
+   *  norm, masked taps crossed. extra: [{di, dj, cls, label}] markers. */
+  function placement(cv, extra = []) {
+    const W_ = KWIN, cs = W_.cell, rows = W_.r1 - W_.r0 + 1, cols = W_.c1 - W_.c0 + 1;
+    const svg = sv("svg", { class: "pc-k-place", viewBox: `-14 -2 ${cols * cs + 16} ${rows * cs + 4}` });
+    for (let i = 0; i < rows; i++) {
+      svg.append(sv("text", { x: -3, y: i * cs + cs * 0.7, class: "pc-mc-note", "text-anchor": "end" }, String(W_.r0 + i)));
+      for (let j = 0; j < cols; j++) svg.append(sv("rect", { x: j * cs, y: i * cs, width: cs, height: cs, class: "pc-k-bg" }));
+    }
+    const norms = cv ? tapNorms(cv) : null, sc = norms ? maxAbs(norms) : 0;
+    if (cv) {
+      const used = new Set(cv.taps.map(([a, b]) => `${a},${b}`));
+      for (let i = 0; i < cv.kh; i++) for (let j = 0; j < cv.kw; j++) {
+        const di = cv.dy + i, dj = cv.dx + j, x = (dj - W_.c0) * cs, y = (di - W_.r0) * cs;
+        if (used.has(`${di},${dj}`)) {
+          const r = svg.appendChild(sv("rect", { x: x + 1, y: y + 1, width: cs - 2, height: cs - 2, class: "pc-k-tap" }));
+          r.style.fill = heatColor(norms[i * cv.kw + j], sc, dark(), false);
+        } else {
+          svg.append(sv("path", { d: `M${x + 4},${y + 4} l${cs - 8},${cs - 8} M${x + cs - 4},${y + 4} l${8 - cs},${cs - 8}`, class: "pc-mc-x" }));
+        }
+      }
+      svg.append(sv("rect", { x: (cv.dx - W_.c0) * cs, y: (cv.dy - W_.r0) * cs, width: cv.kw * cs, height: cv.kh * cs, class: "pc-k-outline" }));
+    }
+    for (const m of extra) {
+      svg.append(sv("rect", { x: (m.dj - W_.c0) * cs + 1, y: (m.di - W_.r0) * cs + 1, width: cs - 2, height: cs - 2, class: m.cls }));
+    }
+    svg.append(sv("rect", { x: -W_.c0 * cs, y: -W_.r0 * cs, width: cs, height: cs, class: "pc-mc-lcursor" }));
+    return svg;
+  }
+
+  // ---------------------------------------------------------------- cards
+  const codeBlock = (...lines) => h("pre", { class: "pc-k-code" }, lines.join("\n"));
+  const card = (key, titleText, ...kids) => h("section", { class: "pc-k-card", "data-key": key },
+    h("h4", { class: "pc-k-title" }, titleText), ...kids);
+  const selOf = (key, dflt) => (st.sel[key] ||= { o: 0, ci: 0, view: dflt });
+
+  /** Spatial conv: placement, code, every output channel's kernel, one kernel's numbers. */
+  function spatialCard(key, titleText, cv, code, extra, halves, placeNote = "") {
+    const s = selOf(key, cv.cin === 1 ? "w" : "norm");
+    const pad = [-cv.dx, cv.kw - 1 + cv.dx, -cv.dy, cv.kh - 1 + cv.dy];
+    const stored = cv.kh * cv.kw, nUsed = cv.taps.length;
+    const lines = [...code,
+      `weight ${shape([cv.cout, cv.cin, cv.kh, cv.kw])}   bias ${shape([cv.cout])}`,
+      cv.mask ? `padding ${cv.kh >> 1}, weight * mask ${cv.mask}: ${nUsed} of ${stored} taps kept, ${stored - nUsed} always 0`
+              : `F.pad(x, (${pad.join(", ")}))   # left, right, top, bottom; negative crops`,
+      `out[r, c] reads rows r${fmtOff(cv.dy)}..r${fmtOff(cv.dy + cv.kh - 1)}, cols c${fmtOff(cv.dx)}..c${fmtOff(cv.dx + cv.kw - 1)}`];
+    // filter bank: one mini kernel per output channel
+    const px = cv.kw * cv.kh > 30 ? 4 : cv.kw * cv.kh > 6 ? 5 : 7, fw = cv.kw * px, fh = cv.kh * px, gap = 3;
+    const nh = halves ? 2 : 1, perHalf = cv.cout / nh;
+    const perRow = Math.max(8, Math.floor(512 / (fw + gap))), rowsHalf = Math.ceil(perHalf / perRow), rowsN = rowsHalf * nh;
+    const bank = h("canvas", { class: "pc-k-bank", width: perRow * (fw + gap), height: rowsN * (fh + gap) + (nh - 1) * 8,
+                               title: "click a kernel to read its numbers" });
+    const ctx = bank.getContext("2d");
+    const slice = (o) => (cv.cin === 1 ? kernelSlice(cv, o, 0) : tapNorms(cv, o));
+    const all = [];
+    for (let o = 0; o < cv.cout; o++) all.push(...slice(o).filter((v, q) => cv.mask == null || v !== 0));
+    const sc = robustScale(all);
+    const posOf = (o) => {
+      const hf = Math.floor(o / perHalf), q = o - hf * perHalf;
+      return [(q % perRow) * (fw + gap), (Math.floor(q / perRow) + hf * rowsHalf) * (fh + gap) + hf * 8];
+    };
+    for (let o = 0; o < cv.cout; o++) {
+      const k = slice(o), [x0, y0] = posOf(o);
+      for (let i = 0; i < cv.kh; i++) for (let j = 0; j < cv.kw; j++) {
+        ctx.fillStyle = heatColor(k[i * cv.kw + j], sc, dark(), cv.cin === 1);
+        ctx.fillRect(x0 + j * px, y0 + i * px, px, px);
+      }
+      if (o === s.o) {
+        ctx.strokeStyle = cssVar(root, "--pc-accent", "#e8590c");
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(x0 - 0.75, y0 - 0.75, fw + 1.5, fh + 1.5);
+      }
+    }
+    bank.addEventListener("click", (e) => {
+      const b = bank.getBoundingClientRect(), x = (e.clientX - b.left) * (bank.width / b.width), y = (e.clientY - b.top) * (bank.height / b.height);
+      for (let o = 0; o < cv.cout; o++) {
+        const [x0, y0] = posOf(o);
+        if (x >= x0 && x < x0 + fw + gap && y >= y0 && y < y0 + fh + gap) { s.o = o; draw(); return; }
+      }
+    });
+    // the numbers of one kernel
+    const C = cv.cout / 2;
+    const viewSeg = cv.cin > 1 ? seg([["norm", `‖W[${s.o}, :, i, j]‖ over ${cv.cin} inputs`], ["w", `W[${s.o}, ci]`]], s.view,
+                                     (v) => { s.view = v; draw(); }) : null;
+    const ciSlider = cv.cin > 1 && s.view === "w" ? h("input", { type: "range", min: "0", max: String(cv.cin - 1), value: String(s.ci),
+      class: "pc-slider", "aria-label": "input channel", oninput: (e) => { s.ci = +e.target.value; draw(); } }) : null;
+    const vals = cv.cin === 1 || s.view === "w" ? kernelSlice(cv, s.o, cv.cin === 1 ? 0 : s.ci) : tapNorms(cv, s.o);
+    const vs = maxAbs(vals), signed = cv.cin === 1 || s.view === "w";
+    const used = new Set(cv.taps.map(([a, b2]) => `${a},${b2}`));
+    const table = h("table", { class: "pc-k-num" },
+      h("tr", {}, h("th", {}), ...Array.from({ length: cv.kw }, (_, j) => h("th", {}, `c${fmtOff(cv.dx + j)}`))),
+      ...Array.from({ length: cv.kh }, (_, i) => h("tr", {}, h("th", {}, `r${fmtOff(cv.dy + i)}`),
+        ...Array.from({ length: cv.kw }, (_, j) => {
+          const v = vals[i * cv.kw + j], on = used.has(`${cv.dy + i},${cv.dx + j}`);
+          const td = h("td", { class: on ? "" : "pc-k-off", title: on ? "" : "masked: multiplied by 0" }, on ? num(v) : "0");
+          if (on) td.style.background = heatColor(v, vs, dark(), signed);
+          return td;
+        }))));
+    const halfNote = halves ? (s.o < C ? `channel ${s.o}: ${halves[0]} half (tanh)` : `channel ${s.o}: ${halves[1]} half (σ, gate of channel ${s.o - C})`)
+                            : `output channel ${s.o}`;
+    return card(key, titleText,
+      h("div", { class: "pc-k-row" },
+        h("figure", { class: "pc-k-fig" }, placement(cv, extra), h("figcaption", { class: "pc-muted pc-small" }, placeNote)),
+        codeBlock(...lines)),
+      h("div", { class: "pc-label pc-gap-sm" }, `all ${cv.cout} output channels` +
+        (cv.cin === 1 ? " (W[o, 0], blue < 0 < red)" : ` (‖W[o, :, i, j]‖ over the ${cv.cin} input channels)`) +
+        (halves ? `: channels 0–${perHalf - 1} (tanh) above, ${perHalf}–${cv.cout - 1} (σ gates) below` : "")),
+      bank,
+      h("div", { class: "pc-k-row pc-gap-sm" },
+        h("div", {}, h("div", { class: "pc-label" }, halfNote, ", bias ", num(cv.b[s.o])), viewSeg && viewSeg.el, ciSlider,
+          ciSlider && h("div", { class: "pc-muted pc-small" }, `input channel ci = ${s.ci}`)),
+        table));
+  }
+
+  /** 1x1 conv or embedding: the whole matrix, hover for a value. */
+  function matrixCard(key, titleText, vals, rows, cols, rowName, colName, code, place) {
+    const px = Math.max(2, Math.min(10, Math.floor(384 / cols)));
+    const { cv, scale } = matrixCanvas(vals, rows, cols, px, dark());
+    const read = h("div", { class: "pc-muted pc-small" }, `hover the matrix · |value| ≤ ${num(scale)}`);
+    cv.addEventListener("pointermove", (e) => {
+      const b = cv.getBoundingClientRect();
+      const j = Math.floor(((e.clientX - b.left) / b.width) * cols), i = Math.floor(((e.clientY - b.top) / b.height) * rows);
+      if (i >= 0 && i < rows && j >= 0 && j < cols) read.textContent = `${rowName} ${i}, ${colName} ${j}: ${vals[i * cols + j].toFixed(4)}`;
+    });
+    return card(key, titleText, h("div", { class: "pc-k-row" }, place || null, codeBlock(...code)), cv, read);
+  }
+  // conv1x1 stores w[ci * cout + o]; show it as PyTorch's weight[o, ci]
+  const asOutIn = (c) => { const m = new Float32Array(c.cout * c.cin); for (let o = 0; o < c.cout; o++) for (let ci = 0; ci < c.cin; ci++) m[o * c.cin + ci] = c.w[ci * c.cout + o]; return m; };
+  const fmtOff = (d) => (d === 0 ? "" : d > 0 ? `+${d}` : `−${-d}`);
+
+  // ---------------------------------------------------------------- overview table
+  function drawOverview(net, arch) {
+    const rows = [];
+    const head = arch === "gated" ? ["layer", "v (vertical)", "h (horizontal)", "v2h", "h_out", "params"]
+                                  : ["layer", "conv (masked)", "kept taps", "params"];
+    net.layers.forEach((L, l) => {
+      let cells, params = 0;
+      const cnt = (c) => (c.kh != null ? c.cout * c.cin * c.kh * c.kw : c.cout * c.cin) + c.cout;
+      if (arch === "gated") {
+        params = cnt(L.v) + cnt(L.h) + cnt(L.v2h) + cnt(L.hOut) + L.vEmb.w.length + L.hEmb.w.length;
+        cells = [`${L.v.kh}×${L.v.kw}`, `${L.h.kh}×${L.h.kw}`, "1×1", "1×1"];
+      } else {
+        params = cnt(L.conv) + L.emb.w.length;
+        cells = [`${L.conv.kh}×${L.conv.kw}, mask ${L.conv.mask}`, `${L.conv.taps.length} / ${L.conv.kh * L.conv.kw}`];
+      }
+      rows.push(h("tr", { class: l === st.layer ? "pc-on" : "", onclick: () => { st.layer = l; layerSlider.value = String(l + 1); draw(); } },
+        h("td", {}, String(l + 1)), ...cells.map((c) => h("td", {}, c)), h("td", {}, params.toLocaleString("en-US"))));
+    });
+    overview.replaceChildren(h("table", { class: "pc-table pc-k-table" },
+      h("tr", {}, ...head.map((t) => h("th", {}, t))), ...rows));
+  }
+
+  // ---------------------------------------------------------------- draw
+  function draw() {
+    archSeg.set(st.arch);
+    const net = nets[st.arch];
+    if (!net) {
+      cards.replaceChildren(h("div", { class: "pc-placeholder pc-muted" },
+        nets.gated ? "No trained PixelCNN in this bundle (train runs/masked)." : "Loading the models…"));
+      overview.replaceChildren();
+      return;
+    }
+    const L = net.layers[st.layer], C = net.C, n = net.layers.length, first = st.layer === 0;
+    layerSlider.max = String(n);
+    layerVal.textContent = `${st.layer + 1} of ${n}`;
+    drawOverview(net, st.arch);
+    const k = first ? net.config.k_first : net.config.k, r = k >> 1, cin = first ? 1 : C;
+    const embCard = (key, title, emb, code) => matrixCard(key, title, emb.w, emb.n, emb.dim, "class", "channel",
+      [code, `weight ${shape([emb.n, emb.dim])}   # row y (10 = no class) is added as a bias`]);
+    const list = [];
+    if (st.arch === "gated") {
+      list.push(spatialCard(`g${st.layer}v`, "Vertical stack · self.v (CausalConv)", L.v,
+        [`self.v = CausalConv(cin, c2, r + 1, k, -r, -r)      # k = ${k}, r = ${r}`,
+         `     = CausalConv(${cin}, ${2 * C}, kh=${r + 1}, kw=${k}, dy=${-r}, dx=${-r})`,
+         `vp = self.v(v) + self.v_emb(y);  v_next = tanh(vp[:${C}]) * σ(vp[${C}:])`],
+        [{ di: 1, dj: 0, cls: "pc-k-feeds" }], ["feature", "gate"],
+        "Rows relative to the output (orange). It covers the current row, so it is shifted: the horizontal stack at the green cell below reads it."));
+      list.push(matrixCard(`g${st.layer}v2h`, "Vertical → horizontal · self.v2h (1×1, after shift_down)", asOutIn(L.v2h),
+        L.v2h.cout, L.v2h.cin, "out", "in",
+        [`self.v2h = nn.Conv2d(c2, c2, 1)   weight ${shape([L.v2h.cout, L.v2h.cin, 1, 1])}`,
+         "hp = self.h(h) + self.v2h(shift_down(vp)) + self.h_emb(y)",
+         "shift_down: h at (r, c) gets vp from (r−1, c), so it never sees row r of the vertical stack"],
+        placement(null, [{ di: -1, dj: 0, cls: "pc-k-v2h" }])));
+      list.push(spatialCard(`g${st.layer}h`, "Horizontal stack · self.h (CausalConv)", L.h,
+        [first ? "self.h = CausalConv(cin, c2, 1, r, 0, -r)          # first layer: excludes xᵢ"
+               : "self.h = CausalConv(cin, c2, 1, r + 1, 0, -r)      # includes xᵢ's own features",
+         `     = CausalConv(${cin}, ${2 * C}, kh=1, kw=${L.h.kw}, dy=0, dx=${-r})`,
+         `h_next = ${first ? "" : "h + "}self.h_out(tanh(hp[:${C}]) * σ(hp[${C}:]))`],
+        [], ["feature", "gate"], first ? "Left of the output only: the output pixel itself is not an input." : "Left of the output, and the output position itself (features of earlier pixels)."));
+      list.push(matrixCard(`g${st.layer}hout`, "Horizontal output · self.h_out (1×1)", asOutIn(L.hOut), C, C, "out", "in",
+        [`self.h_out = nn.Conv2d(channels, channels, 1)   weight ${shape([C, C, 1, 1])}`,
+         first ? "first layer: no residual" : "residual: h_next = h + self.h_out(gate(hp))"]));
+      list.push(embCard(`g${st.layer}ve`, "Class bias, vertical · self.v_emb", L.vEmb, "self.v_emb = nn.Embedding(n_cond, c2)"));
+      list.push(embCard(`g${st.layer}he`, "Class bias, horizontal · self.h_emb", L.hEmb, "self.h_emb = nn.Embedding(n_cond, c2)"));
+      note.textContent = "The Gated PixelCNN has no masks in code: every kernel is a plain rectangle placed at an offset by F.pad, " +
+        "so it cannot reach a later pixel. The vertical kernel covers the current row too (rows r−" + r + "..r); that is why its " +
+        "output is shifted down one row (shift_down) before self.v2h adds it to the horizontal stack. Every weight stored is used.";
+    } else {
+      const A = L.conv.mask === "A";
+      list.push(spatialCard(`m${st.layer}c`, `Masked convolution · self.conv (MaskedConv, mask ${L.conv.mask})`, L.conv,
+        [`self.conv = MaskedConv(cin, channels, k, "${A ? "A" : "B"}")   # k = ${k}`,
+         `          = MaskedConv(${cin}, ${C}, ${k}, "${L.conv.mask}")`,
+         `h_next = ${first ? "" : "h + "}relu(conv2d(h, weight * mask) + self.emb(y))`,
+         `mask: 1 on rows above the centre, and left of it${A ? "" : " plus the centre itself"}; 0 elsewhere`],
+        [], null, `${k}×${k} centred on the output (orange). Crossed taps are multiplied by 0.`));
+      list.push(embCard(`m${st.layer}e`, "Class bias · self.emb", L.emb, "self.emb = nn.Embedding(n_cond, channels)"));
+      note.textContent = `The original PixelCNN stores a full ${k}×${k} kernel and multiplies it by a 0/1 mask on every forward ` +
+        `pass, so ${k * k - L.conv.taps.length} of the ${k * k} taps are parameters that can never matter (the crossed cells, ` +
+        "shown as 0 in the numbers). Mask A (layer 1) also hides the centre, so xᵢ cannot see itself; mask B (later layers) keeps " +
+        "the centre, which there holds features of earlier pixels only. Each kernel reaches only ${k >> 1} column(s) to the right of xᵢ per row " +
+        "it climbs, so stacking them leaves the blind spot of tab 1.";
+    }
+    cards.replaceChildren(...list);
+  }
+
+  const el = h("div", {},
+    h("div", { class: "pc-main" },
+      h("div", { class: "pc-left" },
+        h("div", { class: "pc-label" }, "model"), archSeg.el,
+        h("div", { class: "pc-label pc-gap" }, "layer ", layerVal), layerSlider,
+        h("p", { class: "pc-muted pc-small" }, "Shapes and values come from the trained weights in the bundle " +
+          "(float16), laid out as PyTorch's weight tensors. Click a row to pick a layer.")),
+      h("div", { class: "pc-right" }, overview)),
+    note, cards);
+  draw();
+  return { el, redraw: draw, attach(n) { nets = n; draw(); } };
+}
+
 // ------------------------------------------------------------------ mount
 /**
  * Render the demo into `el`. source: urlSource(...) or the widget's traitlet source.
- * opts.tab: "blind" | "sample" | "inpaint". Returns {setTab, destroy, tabs}.
+ * opts.tab: "blind" | "sample" | "inpaint" | "kernels". Returns {setTab, destroy, tabs}.
  */
 export async function mount(el, source, opts = {}) {
   el.replaceChildren();
   const root = h("div", { class: "pc-root" });
   el.append(root);
-  const tabDefs = [["blind", "1 · Masked convolution"], ["sample", "2 · Sampling"], ["inpaint", "3 · Inpainting"]];
+  const tabDefs = [["blind", "1 · Masked convolution"], ["sample", "2 · Sampling"], ["inpaint", "3 · Inpainting"],
+                   ["kernels", "4 · Kernels in code"]];
   const panels = {};
   const tabBtns = tabDefs.map(([id, label]) => h("button", {
     type: "button", role: "tab", "aria-selected": "false", onclick: () => setTab(id),
@@ -1305,8 +1601,9 @@ export async function mount(el, source, opts = {}) {
   const body = h("div", { class: "pc-body" });
   root.append(bar, body, info);
 
-  const tabs = { blind: maskedConvTab(root) };
+  const tabs = { blind: maskedConvTab(root), kernels: kernelsTab(root) };
   panels.blind = tabs.blind.el;
+  panels.kernels = tabs.kernels.el;
   const placeholder = (msg) => h("div", { class: "pc-placeholder pc-muted" }, msg);
   panels.sample = placeholder("Loading model…");
   panels.inpaint = placeholder("Loading model…");
@@ -1321,12 +1618,12 @@ export async function mount(el, source, opts = {}) {
       tabBtns[i].setAttribute("aria-selected", String(tid === id));
     });
     body.replaceChildren(panels[id]);
-    if (id === "blind") tabs.blind.redraw();
+    if (tabs[id] && tabs[id].redraw) tabs[id].redraw();
     if (opts.onTab) opts.onTab(id);
   }
   setTab(opts.tab || "blind");
   const mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
-  const onScheme = () => { syncTheme(); tabs.blind.redraw(); };
+  const onScheme = () => { syncTheme(); tabs.blind.redraw(); tabs.kernels.redraw(); };
   if (mq) mq.addEventListener("change", onScheme);
 
   try {
@@ -1341,6 +1638,7 @@ export async function mount(el, source, opts = {}) {
                    labels: new Uint8Array(await source.getBuffer(e.labels)) };
     }
     tabs.blind.attach({ gated: net, masked }, examples);
+    tabs.kernels.attach({ gated: net, masked });
     tabs.sample = samplingTab(root, net);
     panels.sample = tabs.sample.el;
     if (examples) {

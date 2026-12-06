@@ -171,3 +171,34 @@
 .pc-k-v { background: var(--pc-rf); opacity: 0.6; }
 .pc-k-h { background: var(--pc-hstack); opacity: 0.6; }
 @media (max-width: 620px) { .pc-mc-under { grid-template-columns: 1fr; } .pc-mc-digits { flex-wrap: wrap; } }
+
+/* tab 4: kernels in code */
+.pc-k-overview { overflow-x: auto; }
+.pc-k-table { width: 100%; font-size: 12px; }
+.pc-k-table tr { cursor: pointer; }
+.pc-k-table td, .pc-k-table th { padding: 1px 8px 1px 0; text-align: left; white-space: nowrap; }
+.pc-k-table td + td { padding-left: 0; text-align: left; font-weight: 400; }
+.pc-k-table tr.pc-on td { color: var(--pc-accent); font-weight: 650; }
+.pc-k-table tr:hover td { background: var(--pc-surface); }
+.pc-k-cards { display: flex; flex-direction: column; gap: 14px; margin-top: 10px; }
+.pc-k-card { border: 1px solid var(--pc-border); border-radius: 8px; padding: 10px 12px 12px; min-width: 0; }
+.pc-k-title { margin: 0 0 8px; font-size: 13.5px; font-weight: 650; }
+.pc-k-row { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.pc-k-place { width: 150px; flex: none; }
+.pc-k-bg { fill: var(--pc-surface); stroke: var(--pc-bg); stroke-width: 0.6; }
+.pc-k-tap { stroke: var(--pc-rf); stroke-width: 1; }
+.pc-k-outline { fill: none; stroke: var(--pc-fg); stroke-width: 1.4; stroke-dasharray: 3 2; }
+.pc-k-feeds { fill: none; stroke: var(--pc-hstack); stroke-width: 2; stroke-dasharray: 2 2; }
+.pc-k-v2h { fill: var(--pc-rf); fill-opacity: 0.6; stroke: var(--pc-rf); }
+.pc-k-code {
+  flex: 1 1 320px; min-width: 0; margin: 0; padding: 8px 10px; overflow-x: auto; border-radius: 6px;
+  background: var(--pc-surface); font: 11.5px/1.5 ui-monospace, "Cascadia Code", Consolas, monospace; color: var(--pc-fg);
+}
+.pc-k-bank, .pc-k-matrix { display: block; max-width: 100%; image-rendering: pixelated; margin-top: 4px; cursor: crosshair; }
+.pc-k-bank { cursor: pointer; }
+.pc-k-num { border-collapse: collapse; font: 11px/1.2 ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.pc-k-num th { font-weight: 500; color: var(--pc-muted-fg); padding: 2px 4px; }
+.pc-k-num td { padding: 4px 5px; text-align: right; border: 1px solid var(--pc-bg); min-width: 38px; color: var(--pc-fg); }
+.pc-k-num td.pc-k-off { color: var(--pc-muted-fg); background: repeating-linear-gradient(45deg, var(--pc-surface) 0 3px, transparent 3px 6px); }
+.pc-k-fig { margin: 0; width: 150px; flex: none; }
+.pc-k-fig figcaption { margin-top: 2px; font-size: 11px; }

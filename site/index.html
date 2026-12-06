@@ -73,6 +73,11 @@
       but continue the strokes. Try conditioning on another class to see how far the model will bend the top half.
       Then switch to <i>keep bottom half</i>. The top now comes first in raster order, so it is generated
       without any knowledge of the bottom, and the halves rarely fit. The −log p of the kept half shows it.</li>
+    <li><b>Kernels in code.</b> Tab 4 shows each layer's tensors as the PyTorch code defines them, with the trained
+      values. In the Gated PixelCNN, the vertical kernel (4×7 in layer 1) covers the current row too, which is why
+      it is shifted down one row before it reaches the horizontal stack. The horizontal kernel (1×3) is cropped by a
+      negative padding so it stops just left of x<sub>i</sub>. The original PixelCNN keeps full square kernels and
+      zeroes the masked half on every pass. Click a kernel in the grid to read its numbers.</li>
   </ul>
   <p class="note">Differences from the paper: pixels are binary, so each conditional is one Bernoulli logit
     instead of a 256-way softmax, and there is one channel, so no R→G→B ordering inside a pixel. The class

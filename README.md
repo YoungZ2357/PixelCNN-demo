@@ -2,7 +2,7 @@
 
 A class-conditional **Gated PixelCNN** (van den Oord et al., *Conditional Image Generation with
 PixelCNN Decoders*, NeurIPS 2016) trained on binarized MNIST. The demo runs the model in the
-browser and has three tabs, one for each idea in the paper:
+browser. Tabs 1–3 cover one idea of the paper each, and tab 4 shows how the code builds the kernels:
 
 1. **Masked convolution.** One test digit goes through the original PixelCNN (one stack of masked
    convolutions) and through the Gated PixelCNN. The tab draws the input, the kernels at pixel xᵢ
@@ -18,6 +18,14 @@ browser and has three tabs, one for each idea in the paper:
    the bottom half instead and the model fails, because it can only condition on the past. The
    −log p of the kept half shows the difference. Drag the dashed line (or focus an image and use
    the arrow keys) to choose how many rows the model is given.
+4. **Kernels in code.** For each layer, every learned tensor as `model.py` builds it: the module
+   and its constructor call, the weight shape, the `F.pad` offsets, where the kernel sits relative
+   to the output pixel, and the trained values. The Gated PixelCNN is split into its parts:
+   vertical stack `v`, `shift_down` + `v2h`, horizontal stack `h`, `h_out` and the two class
+   embeddings. It has no masks: each kernel is a plain rectangle (4×7 and 1×3 in layer 1, 2×3 and
+   1×2 after it), placed by padding so it cannot reach a later pixel. The original PixelCNN stores
+   full 7×7 and 3×3 kernels and multiplies them by mask A/B, so 25 of 49 and 4 of 9 taps are
+   always 0. Click any output channel to read its kernel's numbers.
 
 ## Setup
 
@@ -76,6 +84,11 @@ This needs `node` on PATH and runs these checks:
 - **Original PixelCNN** (if `runs/masked` exists; pick another run with `--masked-run`): logits and
   sampling as above. It also flips every pixel in the blind spot of (12, 14). That pixel's logit
   must not move in PyTorch, and in JS it must not change by a single bit.
+- **Kernels:** the W[o, ci] slices shown in tab 4 equal PyTorch's weight tensors exactly
+  (weight * mask for the masked convolutions).
+
+The PyTorch side of the sampling check runs 784 full forward passes per sample on the CPU, so
+the whole script takes a few minutes.
 
 ## 3. Build and preview the site
 
@@ -87,8 +100,8 @@ uv run python scripts/build_site.py
 uv run python -m http.server -d docs
 ```
 
-Then open http://localhost:8000. You can link straight to a tab with `?tab=blind`, `?tab=sample`
-or `?tab=inpaint`. The bundle is about 2 MB of float16 weights plus 30 test images. To publish,
+Then open http://localhost:8000. You can link straight to a tab with `?tab=blind`, `?tab=sample`,
+`?tab=inpaint` or `?tab=kernels`. The bundle is about 2 MB of float16 weights plus 30 test images. To publish,
 commit `docs/` and set **Settings → Pages → Source** to `main` / `/docs`.
 
 ## Notebook
