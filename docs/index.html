@@ -55,10 +55,14 @@
 
   <h2>Things to try</h2>
   <ul>
-    <li><b>Blind spot.</b> Hover a pixel near the middle of the grid with <i>PixelCNN</i> selected and
-      drag the layers slider up. The receptive field grows along a diagonal, and the red pixels above and to the
-      right of it never join, however many layers you add. Switch to <i>Gated PixelCNN</i>: the vertical stack
-      covers everything above, the horizontal stack covers the row to the left, and the red is gone.</li>
+    <li><b>Masked convolution.</b> With <i>PixelCNN</i> and <i>Training</i> selected, the true digit goes in and one
+      pass gives p(x<sub>i</sub> | x<sub>&lt;i</sub>, y) for all 784 pixels at once. The masks keep each output from
+      seeing its own pixel or later ones. Hover the output to move x<sub>i</sub> and drag the layers slider: the
+      receptive field grows along a diagonal, and the red wedge above and to the right of it never joins, however
+      many layers you add. Press <i>Flip every blind-spot pixel</i>: the outputs around x<sub>i</sub> change, but
+      x<sub>i</sub>'s does not move, to the last bit. Switch to <i>Gated PixelCNN</i>: the vertical stack covers
+      everything above, the horizontal stack covers the row to the left, and the red is gone. Then choose
+      <i>Generation</i>: without a true digit, each pass yields one pixel, which is fed back as input for the next.</li>
     <li><b>Sampling.</b> Pick a digit and press <i>Sample</i>. Each pixel needs its own pass through the network,
       because it depends on the pixels just drawn: 784 passes, one after another. The bar shows the model's
       p(x<sub>i</sub> = 1) for the pixel being drawn. It is near 0 or 1 inside strokes and background, and uncertain at edges.</li>

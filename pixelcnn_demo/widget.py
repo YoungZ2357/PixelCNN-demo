@@ -9,7 +9,7 @@ _STATIC = Path(__file__).parent / "static"
 
 
 class PixelCNNDemo(anywidget.AnyWidget):
-    """The three-tab demo (blind spot, sampling, inpainting), running the model in the browser.
+    """The three-tab demo (masked convolution / blind spot, sampling, inpainting), running the model in the browser.
 
         demo = PixelCNNDemo.from_run("runs/gated")
         demo            # display
@@ -23,8 +23,10 @@ class PixelCNNDemo(anywidget.AnyWidget):
     tab = traitlets.Unicode("blind").tag(sync=True)
 
     @classmethod
-    def from_run(cls, run_dir, dtype="float16", per_class=3, data_dir="./data", **kw):
+    def from_run(cls, run_dir, dtype="float16", per_class=3, data_dir="./data", masked_run=None, **kw):
+        """masked_run: optional MaskedPixelCNN run directory (e.g. "runs/masked") for tab 1."""
         model, metrics, history = load_run(run_dir)
+        masked = load_run(masked_run) if masked_run else None
         manifest, buffers = build_bundle(model, metrics, history, dtype=dtype, per_class=per_class,
-                                         data_dir=data_dir)
+                                         data_dir=data_dir, masked=masked)
         return cls(manifest=manifest, buffers=buffers, **kw)

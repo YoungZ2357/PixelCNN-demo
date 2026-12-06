@@ -20,7 +20,9 @@ Each layer (paper eq. 2-4, Fig. 2), with y the class and h_y a learned per-class
 Class index `n_classes` is "no class": trained with probability p_uncond, so the same model also
 samples unconditionally. Output: one Bernoulli logit per pixel.
 
-`OriginalPixelCNN` (single masked stack, 3x3 masks A then B) exists only to show the blind spot.
+`MaskedPixelCNN` is the original PixelCNN (one stack of masked convolutions, mask A then B) with the
+same head and conditioning, trained for comparison: it has the blind spot. `OriginalPixelCNN`
+(features only, no head) is used by the receptive-field checks.
 """
 import torch
 import torch.nn as nn
@@ -149,5 +151,51 @@ class OriginalPixelCNN(nn.Module):
         return x
 
 
+class MaskedLayer(nn.Module):
+    """Masked k x k convolution + class bias + ReLU; residual connection from layer 2 on."""
+
+    def __init__(self, cin, channels, k, first, n_cond):
+        super().__init__()
+        self.first = first
+        self.conv = MaskedConv(cin, channels, k, "A" if first else "B")
+        self.emb = nn.Embedding(n_cond, channels)
+
+    def forward(self, h, y):
+        out = F.relu(self.conv(h) + self.emb(y)[:, :, None, None])
+        return out if self.first else out + h
+
+
+class MaskedPixelCNN(nn.Module):
+    """Class-conditional PixelCNN with a single stack of masked convolutions (PixelCNN, 2016a):
+    mask A (k_first x k_first) then mask B (k x k). Same head, class bias and "no class" index as
+    GatedPixelCNN, so the two differ only in the stack. It has the blind spot."""
+
+    def __init__(self, channels=64, layers=12, k_first=7, k=3, head=256, n_classes=10):
+        super().__init__()
+        self.config = dict(arch="masked", channels=channels, layers=layers, k_first=k_first, k=k,
+                           head=head, n_classes=n_classes)
+        self.n_classes = n_classes
+        self.layers = nn.ModuleList(
+            [MaskedLayer(1, channels, k_first, True, n_classes + 1)] +
+            [MaskedLayer(channels, channels, k, False, n_classes + 1) for _ in range(layers - 1)])
+        self.head = nn.Sequential(nn.ReLU(), nn.Conv2d(channels, head, 1), nn.ReLU(),
+                                  nn.Conv2d(head, 1, 1))
+
+    null_class = GatedPixelCNN.null_class
+    sample = GatedPixelCNN.sample
+
+    def features(self, x, y):
+        h = x
+        for layer in self.layers:
+            h = layer(h, y)
+        return h
+
+    def forward(self, x, y):
+        return self.head(self.features(x, y))
+
+
 def build(config):
-    return GatedPixelCNN(**config)
+    """Model from a config dict; config["arch"] is "masked" or absent / "gated"."""
+    config = dict(config)
+    arch = config.pop("arch", "gated")
+    return MaskedPixelCNN(**config) if arch == "masked" else GatedPixelCNN(**config)

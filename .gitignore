@@ -17,3 +17,4 @@ runs/**/*.png
 _site/
 # smoke-test runs
 runs/smoke/
+runs/smoke_masked/

@@ -4,38 +4,63 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const dir = process.argv[2];
-const { Net, logitsOf, sampler, receptiveField } = await import(pathToFileURL(join(dir, "engine.mjs")).href);
+const { Net, MaskedNet, logitsOf, sampler, receptiveField } = await import(pathToFileURL(join(dir, "engine.mjs")).href);
 const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
 const fx = JSON.parse(readFileSync(join(dir, "fixtures.json"), "utf8"));
-const buf = readFileSync(join(dir, manifest.weights));
-const net = new Net(manifest, buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+const load = (path) => { const b = readFileSync(join(dir, path)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); };
+const net = new Net(manifest, load(manifest.weights));
 let failed = 0;
 const check = (ok, msg) => { console.log(`${ok ? "ok  " : "FAIL"} ${msg}`); if (!ok) failed++; };
 
-for (const [i, f] of fx.logits.entries()) {
-  const lg = logitsOf(net, Float32Array.from(f.x), f.y);
-  let worst = 0;
-  for (let p = 0; p < 784; p++) worst = Math.max(worst, Math.abs(lg[p] - f.logits[p]));
-  check(worst < 2e-3, `logits ${i} (y=${f.y}): max |JS - torch| = ${worst.toExponential(2)}`);
+function modelChecks(net, f, name) {
+  for (const [i, g] of f.logits.entries()) {
+    const lg = logitsOf(net, Float32Array.from(g.x), g.y);
+    let worst = 0;
+    for (let p = 0; p < 784; p++) worst = Math.max(worst, Math.abs(lg[p] - g.logits[p]));
+    check(worst < 2e-3, `${name} logits ${i} (y=${g.y}): max |JS - torch| = ${worst.toExponential(2)}`);
+  }
+  for (const [i, g] of f.samples.entries()) {
+    let k = 0, last;
+    const t0 = performance.now();
+    for (const s of sampler(net, { y: g.y, rand: () => g.u[k++] })) last = s;
+    const ms = performance.now() - t0;
+    let diff = 0;
+    for (let p = 0; p < 784; p++) diff += last.x[p] !== g.x[p];
+    check(diff === 0, `${name} sample ${i} (y=${g.y}): ${diff} pixels differ from torch's naive sampler; ${ms.toFixed(0)} ms in JS`);
+  }
 }
+modelChecks(net, fx, "gated");
 
-for (const [i, f] of fx.samples.entries()) {
-  let k = 0, last;
-  const t0 = performance.now();
-  for (const s of sampler(net, { y: f.y, rand: () => f.u[k++] })) last = s;
-  const ms = performance.now() - t0;
-  let diff = 0;
-  for (let p = 0; p < 784; p++) diff += last.x[p] !== f.x[p];
-  check(diff === 0, `sample ${i} (y=${f.y}): ${diff} pixels differ from torch's naive sampler; ${ms.toFixed(0)} ms in JS`);
+if (fx.masked) {
+  const m = manifest.masked, c = m.config, b = fx.masked.blind, t = b.r * 28 + b.c;
+  const mnet = new MaskedNet(m, load(m.weights), manifest.dtype, manifest.null_class);
+  modelChecks(mnet, fx.masked, "masked");
+  const rf = receptiveField("original", c.layers, 28, 28, b.r, b.c, c.k, c.k_first);
+  const blind = new Set(b.blind);
+  let mism = 0;
+  for (let q = 0; q < t; q++) mism += !rf[q] !== blind.has(q);
+  check(mism === 0 && blind.size > 0,
+        `masked blind spot of (${b.r},${b.c}): ${blind.size} pixels; ${mism} differ between receptiveField() and torch gradients`);
+  const base = logitsOf(mnet, Float32Array.from(b.x), b.y), flip = logitsOf(mnet, Float32Array.from(b.flipped), b.y);
+  let worst = 0, changed = 0;
+  for (let p = 0; p < 784; p++) { worst = Math.max(worst, Math.abs(flip[p] - b.logits[p])); changed += flip[p] !== base[p]; }
+  check(b.torch_delta < 1e-9 && flip[t] === base[t] && worst < 2e-3,
+        `masked: flipping them changes ${changed} JS logits but not (${b.r},${b.c}): JS Δ = ${Math.abs(flip[t] - base[t])}, ` +
+        `torch Δ = ${b.torch_delta.toExponential(1)}; flipped image max |JS - torch| = ${worst.toExponential(2)}`);
+  const g = manifest.config, grf = receptiveField("gated", g.layers, 28, 28, b.r, b.c, g.k, g.k_first);
+  let out = 0;
+  for (let q = 0; q < t; q++) out += !grf[q];
+  check(out === 0, `gated: ${out} earlier pixels out of reach of (${b.r},${b.c})`);
 }
 
 const byKind = {};
 for (const f of fx.receptive) {
-  const rf = receptiveField(f.kind, f.layers, f.n, f.n, f.r, f.c);
+  const key = `${f.kind}${f.k_first ? ` (${f.k_first}x${f.k_first} first)` : ""}`;
+  const rf = receptiveField(f.kind, f.layers, f.n, f.n, f.r, f.c, f.k ?? 3, f.k_first ?? 3);
   let diff = 0;
   for (let q = 0; q < f.n * f.n; q++) diff += rf[q] !== f.set[q];
-  byKind[f.kind] = (byKind[f.kind] || 0) + diff;
-  if (diff) console.log(`  ${f.kind} L=${f.layers} (${f.r},${f.c}): ${diff} cells differ`);
+  byKind[key] = (byKind[key] || 0) + diff;
+  if (diff) console.log(`  ${key} L=${f.layers} (${f.r},${f.c}): ${diff} cells differ`);
 }
 for (const [k, d] of Object.entries(byKind)) check(d === 0, `receptive fields, ${k}: ${d} cells differ from torch gradients`);
 process.exit(failed ? 1 : 0);

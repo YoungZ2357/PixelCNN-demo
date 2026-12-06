@@ -18,7 +18,7 @@ from pixelcnn_demo.export import export_bundle  # noqa: E402
 STATIC = ROOT / "pixelcnn_demo" / "static"
 
 
-def build_site(run, out, dtype="float16", per_class=3, data_dir=ROOT / "data"):
+def build_site(run, out, dtype="float16", per_class=3, data_dir=ROOT / "data", masked_run=None):
     out = Path(out)
     if (out / "bundle").exists():
         shutil.rmtree(out / "bundle")
@@ -27,7 +27,8 @@ def build_site(run, out, dtype="float16", per_class=3, data_dir=ROOT / "data"):
     for f in ("pixelcnn_demo.js", "pixelcnn_demo.css"):
         shutil.copy(STATIC / f, out / f)
     (out / ".nojekyll").touch()  # serve files as-is
-    export_bundle(run, out / "bundle", dtype=dtype, per_class=per_class, data_dir=data_dir)
+    export_bundle(run, out / "bundle", masked_run=masked_run, dtype=dtype, per_class=per_class,
+                  data_dir=data_dir)
     size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
     print(f"site written to {out.resolve()}  ({size / 1e6:.1f} MB)")
 
@@ -36,10 +37,16 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--run", default=str(ROOT / "runs" / "gated"))
     p.add_argument("--out", default=str(ROOT / "docs"))
+    p.add_argument("--masked-run", default=str(ROOT / "runs" / "masked"),
+                   help="MaskedPixelCNN run for tab 1 (skipped with a warning if it does not exist)")
     p.add_argument("--dtype", default="float16", choices=["float16", "float32"])
     p.add_argument("--per-class", type=int, default=3, help="test images per digit for inpainting")
     args = p.parse_args()
-    build_site(args.run, args.out, args.dtype, args.per_class)
+    masked = args.masked_run if (Path(args.masked_run) / "model.pt").exists() else None
+    if masked is None:
+        print(f"warning: no {args.masked_run}/model.pt; tab 1 will show the Gated PixelCNN only. "
+              "Train it with: uv run python -m pixelcnn_demo.train --arch masked --epochs 15")
+    build_site(args.run, args.out, args.dtype, args.per_class, masked_run=masked)
 
 
 if __name__ == "__main__":

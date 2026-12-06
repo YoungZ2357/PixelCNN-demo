@@ -4,9 +4,14 @@ A class-conditional **Gated PixelCNN** (van den Oord et al., *Conditional Image 
 PixelCNN Decoders*, NeurIPS 2016) trained on binarized MNIST. The demo runs the model in the
 browser and has three tabs, one for each idea in the paper:
 
-1. **Blind spot.** This tab is computed from the architecture alone and needs no model. Hover a
-   pixel to see its receptive field as layers are added. The original PixelCNN never reaches a
-   wedge of earlier pixels. The vertical and horizontal stacks of the Gated PixelCNN reach all of them.
+1. **Masked convolution.** One test digit goes through the original PixelCNN (one stack of masked
+   convolutions) and through the Gated PixelCNN. The tab draws the input, the kernels at pixel xᵢ
+   (mask A / B, or the vertical and horizontal stacks), the receptive field of xᵢ and the output.
+   *Training* feeds in the true digit, and one pass gives all 784 conditionals and the loss.
+   *Generation* needs one pass per pixel, and each sample is fed back in. The original PixelCNN
+   never reaches a wedge of earlier pixels (the blind spot). *Flip every blind-spot pixel* changes
+   them in the input: the output at xᵢ stays exactly the same while the outputs around it change.
+   The field and kernels come from the architecture alone. The outputs come from both trained models.
 2. **Sampling.** Pick a class y and watch the image fill in, one network evaluation per pixel (784
    in all). You can also adjust the temperature and sample one of every digit.
 3. **Inpainting.** Keep the top half of a test digit and the model completes the bottom half. Keep
@@ -41,7 +46,18 @@ uv run python -m pixelcnn_demo.train --resume                        # continue 
 uv run python -m pixelcnn_demo.train --out runs/smoke --channels 32 --layers 8 --head 64 --epochs 1 --max-steps 300 --force
 ```
 
-The last command is a smoke test of about 30 s. Each epoch prints the test NLL in nats per image
+The last command is a smoke test of about 30 s.
+
+Tab 1 also needs the original PixelCNN for comparison: the same size, head and class conditioning,
+but one stack of masked convolutions (7×7 mask A, then 3×3 mask B) instead of the two gated stacks.
+It is written to `runs/masked/`:
+
+```bash
+uv run python -m pixelcnn_demo.train --arch masked --epochs 15
+```
+
+Without it, tab 1 shows the PixelCNN's receptive field and kernels but no outputs. A smoke test
+(about 20 s): `--arch masked --out runs/smoke_masked --epochs 1 --max-steps 300 --force`. Each epoch prints the test NLL in nats per image
 and in bits/dim, both with the true class and with no class.
 
 ## 2. Check the browser engine against PyTorch
@@ -50,13 +66,16 @@ and in bits/dim, both with the true class and with no class.
 uv run python scripts/check_js.py
 ```
 
-This needs `node` on PATH and runs three checks:
+This needs `node` on PATH and runs these checks:
 
 - **Logits:** the JS logits match a PyTorch forward pass (same float16 weights, tolerance 2e-3).
 - **Sampling:** JS sampling (incremental, one step per pixel) gives the same image as PyTorch's
   naive sampler (784 full forward passes) when both use the same random numbers.
 - **Receptive fields:** the receptive fields drawn in tab 1 match the nonzero input gradients of
   real PyTorch models, for both architectures.
+- **Original PixelCNN** (if `runs/masked` exists; pick another run with `--masked-run`): logits and
+  sampling as above. It also flips every pixel in the blind spot of (12, 14). That pixel's logit
+  must not move in PyTorch, and in JS it must not change by a single bit.
 
 ## 3. Build and preview the site
 
@@ -106,15 +125,15 @@ sample takes about 1 s on a laptop.
 
 | Time | Tab | Do | Say |
 | --- | --- | --- | --- |
-| 0:00–1:00 | Blind spot | *PixelCNN*: hover a mid pixel and drag layers 1 → 12. Then switch to *Gated PixelCNN*. | Red pixels come earlier but never reach the output, at any depth. Splitting into a vertical stack (above) and a horizontal stack (left) removes the blind spot. |
-| 1:00–2:20 | Sampling | Sample a 7 at *slow*, then *All digits*, then *none*. Move the temperature. | Each pixel needs its own pass, 784 one after another. Training needs one pass, because the real image supplies every x<ᵢ at once. y enters every gate as a bias. |
+| 0:00–1:10 | Masked convolution | *PixelCNN*, *Training*: point at the 7×7 mask A, drag layers 1 → 12, press *Flip every blind-spot pixel*. Switch to *Gated PixelCNN*. Then *Generation* for a few seconds. | Training feeds in the true digit: one pass, 784 conditionals. The masks keep xᵢ from seeing itself or later pixels. The red wedge comes earlier but never reaches xᵢ: flip all of it and xᵢ's output stays exactly the same. The vertical and horizontal stacks remove the blind spot. Generation needs 784 passes, one per pixel, each sample fed back in. |
+| 1:10–2:20 | Sampling | Sample a 7 at *slow*, then *All digits*, then *none*. Move the temperature. | Each pixel needs its own pass, 784 one after another. Training needs one pass, because the real image supplies every x<ᵢ at once. y enters every gate as a bias. |
 | 2:20–3:30 | Inpainting | Keep the top half and complete it two or three times. Then *keep bottom half*. | The model can only condition on the past. With the top missing, it generates the top blind and the halves do not fit. The −log p of the kept half jumps. |
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `pixelcnn_demo/model.py` | `CausalConv`, `GatedLayer`, `GatedPixelCNN` (plus `OriginalPixelCNN` for the blind spot) |
+| `pixelcnn_demo/model.py` | `CausalConv`, `GatedLayer`, `GatedPixelCNN`; `MaskedConv`, `MaskedPixelCNN` (original PixelCNN, tab 1); `OriginalPixelCNN` (receptive-field checks) |
 | `pixelcnn_demo/data.py` | binarized MNIST (train resampled, test one fixed draw) |
 | `pixelcnn_demo/train.py` | training CLI |
 | `pixelcnn_demo/export.py` | model bundle (`manifest.json` + `weights.bin` + test images) |

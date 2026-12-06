@@ -1,8 +1,10 @@
-"""Train the class-conditional Gated PixelCNN on binarized MNIST.
+"""Train the class-conditional Gated PixelCNN (or, with --arch masked, the original masked PixelCNN)
+on binarized MNIST.
 
     uv run python -m pixelcnn_demo.train                       # defaults -> runs/gated
     uv run python -m pixelcnn_demo.train --epochs 40 --channels 64 --layers 12
     uv run python -m pixelcnn_demo.train --resume              # continue runs/gated
+    uv run python -m pixelcnn_demo.train --arch masked --epochs 15   # -> runs/masked
     uv run python -m pixelcnn_demo.train --max-steps 200 --channels 32 --layers 6 --out runs/smoke
 
 A run directory holds:
@@ -73,12 +75,14 @@ def train(args):
     torch.manual_seed(args.seed)
     device = get_device(args.device)
     amp = args.amp and device.type == "cuda"
-    out = Path(args.out)
+    out = Path(args.out or f"runs/{args.arch}")
     out.mkdir(parents=True, exist_ok=True)
     train_loader, test_loader = get_loaders(args.data, args.batch, args.workers,
                                             pin_memory=device.type == "cuda")
     config = dict(channels=args.channels, layers=args.layers, k_first=args.k_first, k=args.k,
                   head=args.head, n_classes=10)
+    if args.arch == "masked":
+        config = {"arch": "masked", **config}
     model = build(config).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs * len(train_loader))
@@ -144,13 +148,15 @@ def train(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--out", default="runs/gated")
+    p.add_argument("--arch", default="gated", choices=["gated", "masked"],
+                   help="gated: Gated PixelCNN; masked: original PixelCNN (one masked stack, blind spot)")
+    p.add_argument("--out", default=None, help="run directory (default runs/<arch>)")
     p.add_argument("--data", default="./data")
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--channels", type=int, default=64)
-    p.add_argument("--layers", type=int, default=12, help="gated layers, the first included")
+    p.add_argument("--layers", type=int, default=12, help="layers, the first included")
     p.add_argument("--k-first", type=int, default=7)
     p.add_argument("--k", type=int, default=3)
     p.add_argument("--head", type=int, default=256)

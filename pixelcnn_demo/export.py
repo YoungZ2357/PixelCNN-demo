@@ -16,8 +16,12 @@ manifest:
      "head": [conv1x1, conv1x1],                       # ReLU before each
      "metrics": {"epoch", "test", "test_uncond"} | null,   # nats / image
      "history": [...] | null,
-     "examples": {"images", "labels", "n", "per_class"} | null}
+     "examples": {"images", "labels", "n", "per_class"} | null,
+     "masked": null | {"config", "weights": "masked/weights.bin", "metrics", "history",
+                       "layers": [{"first": bool, "conv": mconv, "emb": emb}],   # MaskedPixelCNN
+                       "head": [conv1x1, conv1x1]}}
     conv     = {"cin", "cout", "kh", "kw", "dy", "dx", "w", "b"}   # w: [cout, cin, kh, kw] row-major
+    mconv    = conv + {"mask": "A" | "B"}   # k x k, dy = dx = -k//2, w already multiplied by the mask
     conv1x1  = {"cin", "cout", "w", "b"}                            # w: [cout, cin]
     emb      = {"n", "dim", "w"}                                    # w: [n, dim]
     w, b: element offsets into weights.bin.
@@ -52,6 +56,23 @@ def _conv(blob, m):
             "dy": m.dy, "dx": m.dx, "w": blob.add(c.weight), "b": blob.add(c.bias)}
 
 
+def _mconv(blob, m):
+    k = m.kernel_size[0]
+    return {"cin": m.in_channels, "cout": m.out_channels, "kh": k, "kw": k, "dy": -(k // 2),
+            "dx": -(k // 2), "mask": "B" if m.mask[0, 0, k // 2, k // 2] else "A",
+            "w": blob.add(m.weight * m.mask), "b": blob.add(m.bias)}
+
+
+def _masked_entry(model, dtype, metrics=None, history=None):
+    """(manifest["masked"], weights bytes) for a MaskedPixelCNN."""
+    blob = _Blob(dtype)
+    layers = [{"first": L.first, "conv": _mconv(blob, L.conv), "emb": _emb(blob, L.emb)}
+              for L in model.layers]
+    head = [_conv1x1(blob, model.head[1]), _conv1x1(blob, model.head[3])]
+    return ({"config": model.config, "weights": "masked/weights.bin", "metrics": metrics,
+             "history": history, "layers": layers, "head": head}, blob.bytes())
+
+
 def _conv1x1(blob, c):
     return {"cin": c.in_channels, "cout": c.out_channels, "w": blob.add(c.weight), "b": blob.add(c.bias)}
 
@@ -65,8 +86,10 @@ def example_indices(labels, per_class):
     return np.concatenate([np.flatnonzero(labels == d)[:per_class] for d in range(10)])
 
 
-def build_bundle(model, metrics=None, history=None, dtype="float16", per_class=3, data_dir="./data"):
-    """Returns (manifest dict, {path: bytes}). per_class: test images per digit (0 to skip)."""
+def build_bundle(model, metrics=None, history=None, dtype="float16", per_class=3, data_dir="./data",
+                 masked=None):
+    """Returns (manifest dict, {path: bytes}). per_class: test images per digit (0 to skip).
+    masked: optional (MaskedPixelCNN, metrics, history), shipped alongside for tab 1."""
     blob = _Blob(dtype)
     layers = [{"first": L.first, "v": _conv(blob, L.v), "h": _conv(blob, L.h),
                "v2h": _conv1x1(blob, L.v2h), "h_out": _conv1x1(blob, L.h_out),
@@ -85,7 +108,9 @@ def build_bundle(model, metrics=None, history=None, dtype="float16", per_class=3
     manifest = {"version": FORMAT_VERSION, "image": [28, 28], "config": model.config,
                 "null_class": model.null_class, "dtype": dtype, "weights": "weights.bin",
                 "layers": layers, "head": head, "metrics": metrics, "history": history,
-                "examples": examples}
+                "examples": examples, "masked": None}
+    if masked is not None:
+        manifest["masked"], buffers["masked/weights.bin"] = _masked_entry(masked[0], dtype, *masked[1:])
     return manifest, buffers
 
 
@@ -104,10 +129,12 @@ def load_run(run_dir, device="cpu"):
     return model, metrics, history
 
 
-def export_bundle(run_dir, out_dir, **kw):
-    """Write the bundle of a run directory to out_dir. kw: see build_bundle."""
+def export_bundle(run_dir, out_dir, masked_run=None, **kw):
+    """Write the bundle of a run directory to out_dir (plus a MaskedPixelCNN run, if given).
+    kw: see build_bundle."""
     model, metrics, history = load_run(run_dir)
-    manifest, buffers = build_bundle(model, metrics, history, **kw)
+    masked = load_run(masked_run) if masked_run else None
+    manifest, buffers = build_bundle(model, metrics, history, masked=masked, **kw)
     out_dir = Path(out_dir)
     for path, data in buffers.items():
         p = out_dir / path

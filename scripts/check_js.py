@@ -1,13 +1,16 @@
 """Check the browser engine (static/pixelcnn_demo.js) against PyTorch. Needs node on PATH.
 
-    uv run python scripts/check_js.py                  # runs/gated
-    uv run python scripts/check_js.py --run runs/smoke
+    uv run python scripts/check_js.py                  # runs/gated (+ runs/masked if it exists)
+    uv run python scripts/check_js.py --run runs/smoke --masked-run runs/smoke_masked
 
 1. logits: JS incremental evaluation vs a PyTorch forward pass, same float16-rounded weights.
 2. sampling: the same uniform draws through JS (cached, one step per pixel) and PyTorch (one full
    forward pass per pixel) must give the same image.
 3. receptive fields: receptiveField() in JS vs the nonzero input gradient of PyTorch models with
    random weights, for both the original PixelCNN and the gated one.
+4. with a MaskedPixelCNN run: its logits and sampling, as in 1 and 2, and the blind spot: flipping
+   every pixel in the blind spot of a target pixel leaves that pixel's logit unchanged, in PyTorch
+   and, bit for bit, in JS (tab 1 relies on that).
 """
 import argparse
 import json
@@ -16,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import torch
 
@@ -24,12 +28,16 @@ sys.path.insert(0, str(ROOT))
 
 from pixelcnn_demo.data import get_test_set  # noqa: E402
 from pixelcnn_demo.export import build_bundle, load_run, round_weights  # noqa: E402
-from pixelcnn_demo.model import GatedPixelCNN, OriginalPixelCNN  # noqa: E402
+from pixelcnn_demo.model import GatedPixelCNN, OriginalPixelCNN, build  # noqa: E402
+
+BLIND_TARGET = (12, 14)
 
 
-def write_bundle(model, out, dtype):
-    manifest, buffers = build_bundle(model, dtype=dtype, per_class=0)
+def write_bundle(model, out, dtype, masked=None):
+    manifest, buffers = build_bundle(model, dtype=dtype, per_class=0,
+                                     masked=None if masked is None else (masked, None, None))
     for path, data in buffers.items():
+        (out / path).parent.mkdir(parents=True, exist_ok=True)
         (out / path).write_bytes(data)
     (out / "manifest.json").write_text(json.dumps(manifest))
 
@@ -44,6 +52,17 @@ def naive_sample(model, y, u):
     return x.flatten()
 
 
+def arch_field(config, r, c, n=28):
+    """Input pixels that reach output (r, c), from the architecture alone: the nonzero input
+    gradient of a random-weight model with this config (ReLU swapped for tanh, so no unit is dead)."""
+    torch.manual_seed(0)
+    m = build({**config, "channels": 4, "head": 4}).double()
+    x = torch.rand(1, 1, n, n, dtype=torch.float64, requires_grad=True)
+    with mock.patch("torch.nn.functional.relu", torch.tanh):
+        m.features(x, torch.tensor([0]))[0, :, r, c].sum().backward()
+    return (x.grad[0, 0] != 0).flatten()
+
+
 def receptive_fixtures(n=16):
     torch.manual_seed(0)
     cases = []
@@ -56,12 +75,49 @@ def receptive_fixtures(n=16):
                 m.features(x, torch.tensor([0]))[0, :, r, c].sum().backward()
                 g = (x.grad[0, 0] != 0).flatten().int().tolist()
                 cases.append({"kind": kind, "layers": layers, "r": r, "c": c, "n": n, "set": g})
+    # the trained models' kernel sizes: 7 x 7 first layer, 3 x 3 after it
+    for kind, cfg in (("original", {"arch": "masked"}), ("gated", {})):
+        for layers in (1, 3, 6):
+            for r, c in ((5, 9), (10, 8), (15, 15), (3, 0)):
+                g = arch_field({**cfg, "layers": layers, "k_first": 7, "k": 3}, r, c, n)
+                cases.append({"kind": kind, "layers": layers, "r": r, "c": c, "n": n,
+                              "set": g.int().tolist(), "k": 3, "k_first": 7})
     return cases
+
+
+def model_fixtures(model, images, seed):
+    out = {"logits": [], "samples": []}
+    with torch.no_grad():
+        for img, y in images:
+            lg = model(img.reshape(1, 1, 28, 28).double(), torch.tensor([y])).flatten()
+            out["logits"].append({"x": img.int().tolist(), "y": y, "logits": lg.tolist()})
+    g = torch.Generator().manual_seed(seed)
+    for y in (3, model.null_class):
+        u = torch.rand(784, generator=g, dtype=torch.float64)
+        out["samples"].append({"y": y, "u": u.tolist(), "x": naive_sample(model, y, u).int().tolist()})
+    return out
+
+
+def blind_fixture(model, img, y):
+    """Flip every pixel in the blind spot of BLIND_TARGET: its logit must not move."""
+    r, c = BLIND_TARGET
+    t = r * 28 + c
+    field = arch_field(model.config, r, c)
+    blind = [q for q in range(t) if not field[q]]
+    flipped = img.clone()
+    flipped[blind] = 1 - flipped[blind]
+    with torch.no_grad():
+        a = model(img.reshape(1, 1, 28, 28).double(), torch.tensor([y])).flatten()
+        b = model(flipped.reshape(1, 1, 28, 28).double(), torch.tensor([y])).flatten()
+    return {"x": img.int().tolist(), "flipped": flipped.int().tolist(), "y": y, "r": r, "c": c,
+            "blind": blind, "torch_delta": abs(a[t] - b[t]).item(), "logits": b.tolist()}
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--run", default=str(ROOT / "runs" / "gated"))
+    p.add_argument("--masked-run", default=str(ROOT / "runs" / "masked"),
+                   help="MaskedPixelCNN run; its checks are skipped if it does not exist")
     p.add_argument("--dtype", default="float16", choices=["float16", "float32"])
     p.add_argument("--data", default=str(ROOT / "data"))
     args = p.parse_args()
@@ -73,19 +129,21 @@ def main():
     x, labels = get_test_set(args.data)
     images = [(x[0].flatten(), int(labels[0])), (x[1].flatten(), model.null_class),
               (torch.bernoulli(torch.full((784,), 0.3), generator=torch.Generator().manual_seed(1)), 4)]
-    fixtures = {"logits": [], "samples": [], "receptive": receptive_fixtures()}
-    with torch.no_grad():
-        for img, y in images:
-            lg = model(img.reshape(1, 1, 28, 28).double(), torch.tensor([y])).flatten()
-            fixtures["logits"].append({"x": img.int().tolist(), "y": y, "logits": lg.tolist()})
-    g = torch.Generator().manual_seed(2)
-    for y in (3, model.null_class):
-        u = torch.rand(784, generator=g, dtype=torch.float64)
-        fixtures["samples"].append({"y": y, "u": u.tolist(), "x": naive_sample(model, y, u).int().tolist()})
+    fixtures = {**model_fixtures(model, images, 2), "receptive": receptive_fixtures()}
+    masked = None
+    if (Path(args.masked_run) / "model.pt").exists():
+        masked, _, _ = load_run(args.masked_run)
+        masked = round_weights(masked, args.dtype).double().eval()
+        fixtures["masked"] = model_fixtures(masked, images, 3)
+        fixtures["masked"]["blind"] = b = blind_fixture(masked, *images[0])
+        print(f"masked: flipping the {len(b['blind'])} blind-spot pixels of {BLIND_TARGET} moves its "
+              f"torch logit by {b['torch_delta']:.1e}")
+    else:
+        print(f"no {args.masked_run}/model.pt: skipping the MaskedPixelCNN checks")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        write_bundle(model, tmp, args.dtype)
+        write_bundle(model, tmp, args.dtype, masked)
         (tmp / "fixtures.json").write_text(json.dumps(fixtures))
         shutil.copy(ROOT / "pixelcnn_demo" / "static" / "pixelcnn_demo.js", tmp / "engine.mjs")
         r = subprocess.run(["node", str(ROOT / "scripts" / "check_js.mjs"), str(tmp)])

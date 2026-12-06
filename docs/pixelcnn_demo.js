@@ -1,9 +1,10 @@
-// Gated PixelCNN demo: blind spot, class-conditional sampling and inpainting, in the browser.
+// Gated PixelCNN demo: masked convolution and the blind spot, class-conditional sampling and
+// inpainting, in the browser.
 //
 // One file, no build step, used two ways:
 //   - notebook:    anywidget default export (data arrives through traitlets)
 //   - static site: import { mount, urlSource } from "./pixelcnn_demo.js"
-// The engine (Net, sampler, receptiveField) touches no DOM, so node can import it for tests.
+// The engine (Net, MaskedNet, sampler, receptiveField) touches no DOM, so node can import it for tests.
 // Bundle format: see pixelcnn_demo/export.py.
 
 const H = 28, W = 28, N = H * W;
@@ -60,10 +61,12 @@ const softplus = (z) => (z > 0 ? z + Math.log1p(Math.exp(-z)) : Math.log1p(Math.
 const bernNll = (z, val) => (val ? softplus(-z) : softplus(z));
 
 // Convolution weights re-laid out as [tap][cin][cout], so the inner loop runs over cout.
-function causalConv(P, s) {
+// keep(i, j): which kernel taps to use (all by default); a masked conv drops the masked ones.
+function causalConv(P, s, keep = null) {
   const taps = [], w = new Float32Array(s.kh * s.kw * s.cin * s.cout);
   for (let i = 0; i < s.kh; i++) {
     for (let j = 0; j < s.kw; j++) {
+      if (keep && !keep(s.dy + i, s.dx + j)) continue;
       const t = taps.length;
       taps.push([s.dy + i, s.dx + j]);
       for (let ci = 0; ci < s.cin; ci++) {
@@ -73,8 +76,12 @@ function causalConv(P, s) {
       }
     }
   }
-  return { cin: s.cin, cout: s.cout, taps, w, b: P.slice(s.b, s.b + s.cout) };
+  return { cin: s.cin, cout: s.cout, taps, w: w.slice(0, taps.length * s.cin * s.cout),
+           b: P.slice(s.b, s.b + s.cout) };
 }
+
+/** PixelCNN raster mask: rows above, and the current row to the left (mask B: and the centre). */
+export const maskKeep = (mask) => (di, dj) => di < 0 || (di === 0 && (dj < 0 || (mask === "B" && dj === 0)));
 
 function conv1x1(P, s) {
   const w = new Float32Array(s.cin * s.cout);
@@ -108,6 +115,7 @@ function matvecAdd(acc, src, off, cin, cout, w, woff) {
 export class Net {
   constructor(manifest, buffer) {
     const P = manifest.dtype === "float16" ? halfToFloat32(buffer) : new Float32Array(buffer);
+    this.arch = "gated";
     this.config = manifest.config;
     this.nullClass = manifest.null_class;
     this.C = manifest.config.channels;
@@ -173,16 +181,68 @@ export class Net {
       const ho = st.h[l];
       for (let o = 0; o < C; o++) ho[pos * C + o] = L.first ? out[o] : out[o] + src[pos * C + o];
     });
-    const [h1, h2] = this.head, z = this.tmp.z, rl = this.tmp.r, last = st.h[st.h.length - 1];
-    for (let o = 0; o < C; o++) rl[o] = Math.max(0, last[pos * C + o]);
-    for (let o = 0; o < h1.cout; o++) z[o] = h1.b[o];
-    matvecAdd(z, rl, 0, C, h1.cout, h1.w, 0);
-    for (let o = 0; o < h1.cout; o++) z[o] = Math.max(0, z[o]);
-    const one = this.tmp.one;
-    one[0] = h2.b[0];
-    matvecAdd(one, z, 0, h1.cout, 1, h2.w, 0);
-    return one[0];
+    return headLogit(this, st.h[st.h.length - 1], pos);
   }
+}
+
+/**
+ * Original PixelCNN: one stack of masked convolutions (manifest.masked, MaskedPixelCNN in
+ * model.py). Same interface as Net, so sampler() and logitsOf() drive it too. A masked layer's
+ * output at (r, c) reads its input at (r, c) and earlier only, so stepH evaluates position (r, c)
+ * through every layer; earlier positions were computed by earlier steps. finishRow has nothing to do.
+ */
+export class MaskedNet {
+  constructor(entry, buffer, dtype, nullClass) {
+    const P = dtype === "float16" ? halfToFloat32(buffer) : new Float32Array(buffer);
+    this.arch = "masked";
+    this.config = entry.config;
+    this.nullClass = nullClass;
+    this.C = entry.config.channels;
+    this.layers = entry.layers.map((s) => ({
+      first: s.first, mask: s.conv.mask, conv: causalConv(P, s.conv, maskKeep(s.conv.mask)),
+      emb: embedding(P, s.emb),
+    }));
+    this.head = entry.head.map((s) => conv1x1(P, s));
+    this.tmp = { a: new Float32Array(this.C), r: new Float32Array(this.C),
+                 z: new Float32Array(this.head[0].cout), one: new Float32Array(1) };
+  }
+
+  newState(y) {
+    return { y, x: new Float32Array(N), h: this.layers.map(() => new Float32Array(N * this.C)) };
+  }
+
+  finishRow() {}
+
+  stepH(st, r, c) {
+    const C = this.C, acc = this.tmp.a, pos = r * W + c;
+    this.layers.forEach((L, l) => {
+      const src = l === 0 ? st.x : st.h[l - 1], cv = L.conv, cin = cv.cin, emb = L.emb.w, eo = st.y * C;
+      for (let o = 0; o < C; o++) acc[o] = cv.b[o] + emb[eo + o];
+      cv.taps.forEach(([di, dj], t) => {
+        const rr = r + di, cc = c + dj;
+        if (rr < 0 || cc < 0 || cc >= W) return;
+        matvecAdd(acc, src, (rr * W + cc) * cin, cin, C, cv.w, t * cin * C);
+      });
+      const ho = st.h[l];
+      for (let o = 0; o < C; o++) {
+        const v = Math.max(0, acc[o]);
+        ho[pos * C + o] = L.first ? v : v + src[pos * C + o];
+      }
+    });
+    return headLogit(this, st.h[st.h.length - 1], pos);
+  }
+}
+
+// ReLU -> 1x1 -> ReLU -> 1x1 on the last features at pos (shared by both nets)
+function headLogit(net, last, pos) {
+  const C = net.C, [h1, h2] = net.head, { z, r: rl, one } = net.tmp;
+  for (let o = 0; o < C; o++) rl[o] = Math.max(0, last[pos * C + o]);
+  for (let o = 0; o < h1.cout; o++) z[o] = h1.b[o];
+  matvecAdd(z, rl, 0, C, h1.cout, h1.w, 0);
+  for (let o = 0; o < h1.cout; o++) z[o] = Math.max(0, z[o]);
+  one[0] = h2.b[0];
+  matvecAdd(one, z, 0, h1.cout, 1, h2.w, 0);
+  return one[0];
 }
 
 /**
@@ -407,115 +467,557 @@ function animate(gen, speed, onStep, onDone) {
 const fmt = (v, d = 1) => (v == null || !isFinite(v) ? "–" : v.toFixed(d));
 const classLabel = (y, net) => (y === net.nullClass ? "none" : String(y));
 
-// ------------------------------------------------------------------ tab 1: blind spot
-const BS_N = 16;
+// ------------------------------------------------------------------ tab 1: masked convolution
+// One test digit through PixelCNN (one masked stack) and Gated PixelCNN (vertical + horizontal
+// stacks), in training (the true digit in, all 784 conditionals from one pass) and in generation
+// (one pass per pixel, each sample fed back in). The receptive field and the kernels are drawn
+// from the architecture; the outputs are the trained models', computed in the browser.
+const SVG_NS = "http://www.w3.org/2000/svg";
+function sv(tag, attrs = {}, ...kids) {
+  const e = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) if (v != null) e.setAttribute(k, v);
+  for (const k of kids) if (k != null) e.append(k);
+  return e;
+}
 
-function blindSpotTab(root) {
-  const st = { kind: "original", layers: 4, target: [10, 8], pinned: false };
-  const cell = 24;
-  const canvas = h("canvas", { class: "pc-grid", width: BS_N * cell, height: BS_N * cell,
-                               tabindex: "0", "aria-label": "receptive field grid" });
-  const kindSeg = seg([["original", "PixelCNN"], ["gated", "Gated PixelCNN"]], st.kind,
-                      (v) => { st.kind = v; draw(); });
-  const layerVal = h("span", { class: "pc-value" });
-  const slider = h("input", { type: "range", min: "1", max: "12", step: "1", value: String(st.layers),
-                              class: "pc-slider", "aria-label": "number of layers",
-                              oninput: () => { st.layers = +slider.value; draw(); } });
-  const stats = h("div", { class: "pc-stats" });
-  const swatch = (cls, label) => h("span", { class: "pc-key" }, h("i", { class: cls }), label);
-  const legend = h("div", { class: "pc-legend" },
-    swatch("pc-k-target", "pixel xᵢ being predicted"),
-    swatch("pc-k-rf", "in the receptive field"),
-    swatch("pc-k-later", "in x<ᵢ, reached with more layers"),
-    swatch("pc-k-blind", "in x<ᵢ, never reached: blind spot"),
-    swatch("pc-k-future", "after xᵢ, must stay unseen"));
-  const caption = h("p", { class: "pc-muted pc-small" });
+function mulberry32(seed) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
-  function categories() {
-    const [r0, c0] = st.target, t = r0 * BS_N + c0;
-    const rf = receptiveField(st.kind, st.layers, BS_N, BS_N, r0, c0);
-    const all = receptiveField(st.kind, 2 * BS_N, BS_N, BS_N, r0, c0);  // enough to saturate
-    const cat = new Array(BS_N * BS_N);
-    const n = { past: t, rf: 0, later: 0, blind: 0 };
-    for (let q = 0; q < BS_N * BS_N; q++) {
-      if (q === t) cat[q] = "target";
-      else if (q > t) cat[q] = "future";
-      else if (rf[q]) { cat[q] = "rf"; n.rf++; }
-      else if (all[q]) { cat[q] = "later"; n.later++; }
-      else { cat[q] = "blind"; n.blind++; }
+/** Drain a sampler generator in ~25 ms slices, so the page stays responsive. onDone(steps). */
+function runChunked(gen, onDone) {
+  let stopped = false;
+  const steps = [];
+  const slice = () => {
+    if (stopped) return;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 25) {
+      const s = gen.next();
+      if (s.done) { onDone(steps); return; }
+      steps.push({ logit: s.value.logit, p: s.value.p, val: s.value.val });
     }
-    return { cat, n };
+    setTimeout(slice, 0);
+  };
+  setTimeout(slice, 0);
+  return { stop() { stopped = true; } };
+}
+
+const MC = 9, MG = W * MC;                      // grid cell and grid size (SVG units)
+const LENS = { r0: -4, r1: 2, c0: -4, c1: 4, cell: 14 };
+const MX = { input: 0, lens: MG + 52, output: MG + 52 + 9 * LENS.cell + 52 };
+const MTOP = 30;
+const GEN_RATE = { slow: 25, normal: 120, fast: 600 };  // pixels per second
+const DEFAULT_CFG = { layers: 12, k_first: 7, k: 3 };
+const kindOf = (arch) => (arch === "masked" ? "original" : "gated");
+const ARCH_NAME = { masked: "PixelCNN", gated: "Gated PixelCNN" };
+
+/** Kernel footprint of one layer, relative to the output pixel: [{di, dj, role}] with role
+ *  "tap" (masked conv), "v" (vertical stack, after the one-row shift), "h" (horizontal stack) or
+ *  "masked" (inside the k x k square but zeroed by the mask). */
+function footprint(arch, k, first) {
+  const r = k >> 1, out = [];
+  if (arch === "masked") {
+    const keep = maskKeep(first ? "A" : "B");
+    for (let di = -r; di <= r; di++) for (let dj = -r; dj <= r; dj++) {
+      out.push({ di, dj, role: keep(di, dj) ? "tap" : "masked" });
+    }
+  } else {
+    for (let di = -r - 1; di <= -1; di++) for (let dj = -r; dj <= r; dj++) out.push({ di, dj, role: "v" });
+    for (let dj = -r; dj <= (first ? -1 : 0); dj++) out.push({ di: 0, dj, role: "h" });
   }
+  return out;
+}
+
+function maskedConvTab(root) {
+  const st = {
+    arch: "masked", mode: "train", view: "p", idx: 0, target: 12 * W + 14, pinned: false,
+    depth: DEFAULT_CFG.layers, flips: new Set(), t: 0, seed: 1, playing: false, speed: "normal",
+  };
+  let nets = { masked: null, gated: null }, examples = null;
+  const cache = new Map();                                // "arch:idx" -> base logits
+  let job = null, raf = 0, outputs = null, deltas = null, gen = null, busyMsg = "";
+
+  const cfg = () => (nets[st.arch] ? nets[st.arch].config : DEFAULT_CFG);
+  const accent = () => cssVar(root, "--pc-accent", "#e8590c");
+  const image = () => {
+    if (!examples) return new Float32Array(N);
+    const x = Float32Array.from(examples.images.subarray(st.idx * N, (st.idx + 1) * N));
+    for (const q of st.flips) x[q] = 1 - x[q];
+    return x;
+  };
+  const label = () => (examples ? examples.labels[st.idx] : 0);
+
+  // ---------------------------------------------------------------- receptive field
+  const fieldCache = new Map();
+  function field(arch, t) {
+    const key = `${arch}:${t}`;
+    if (fieldCache.has(key)) return fieldCache.get(key);
+    const c = nets[arch] ? nets[arch].config : DEFAULT_CFG, kind = kindOf(arch), r = (t / W) | 0, col = t % W;
+    const depth = new Uint8Array(N);                      // fewest layers that reach q (0: none)
+    for (let l = c.layers; l >= 1; l--) {
+      const rf = receptiveField(kind, l, H, W, r, col, c.k, c.k_first);
+      for (let q = 0; q < N; q++) if (rf[q]) depth[q] = l;
+    }
+    const all = receptiveField(kind, 2 * H, H, W, r, col, c.k, c.k_first);  // any depth
+    const f = { depth, all };
+    if (fieldCache.size > 400) fieldCache.clear();
+    fieldCache.set(key, f);
+    return f;
+  }
+
+  // ---------------------------------------------------------------- SVG skeleton
+  const svg = sv("svg", { class: "pc-mc", viewBox: `0 0 ${MX.output + MG} ${MTOP + MG + 36}`,
+                          role: "img", tabindex: "0",
+                          "aria-label": "input, masked convolution and output of the selected PixelCNN" });
+  const defs = sv("defs", {},
+    sv("pattern", { id: "pc-hatch", width: "4", height: "4", patternUnits: "userSpaceOnUse",
+                    patternTransform: "rotate(45)" },
+      sv("rect", { width: "4", height: "4", class: "pc-mc-blindbg" }),
+      sv("line", { x1: "0", y1: "0", x2: "0", y2: "4", class: "pc-mc-hatchline" })),
+    sv("marker", { id: "pc-arrow", viewBox: "0 0 10 10", refX: "8", refY: "5", markerWidth: "6",
+                   markerHeight: "6", orient: "auto-start-reverse" },
+      sv("path", { d: "M0,0 L10,5 L0,10 z", class: "pc-mc-arrowhead" })));
+  svg.append(defs);
+  const title = (x, text) => sv("text", { x, y: MTOP - 10, class: "pc-mc-title" }, text);
+  const inTitle = title(MX.input, ""), lensTitle = title(MX.lens, "masked convolution at xᵢ"), outTitle = title(MX.output, "");
+  svg.append(inTitle, lensTitle, outTitle);
+
+  function grid(x0, cls) {
+    const g = sv("g", { transform: `translate(${x0},${MTOP})`, class: cls });
+    const px = [], ov = [];
+    for (let q = 0; q < N; q++) {
+      const x = (q % W) * MC, y = ((q / W) | 0) * MC;
+      px.push(g.appendChild(sv("rect", { x, y, width: MC, height: MC })));
+    }
+    for (let q = 0; q < N; q++) {
+      const x = (q % W) * MC, y = ((q / W) | 0) * MC;
+      ov.push(g.appendChild(sv("rect", { x, y, width: MC, height: MC, class: "pc-mc-none" })));
+    }
+    g.append(sv("rect", { x: 0, y: 0, width: MG, height: MG, class: "pc-mc-frame" }));
+    const cursor = g.appendChild(sv("rect", { width: MC, height: MC, class: "pc-mc-cursor" }));
+    return { g, px, ov, cursor };
+  }
+  const gin = grid(MX.input, "pc-mc-in"), gout = grid(MX.output, "pc-mc-out");
+  const lensG = sv("g", { transform: `translate(${MX.lens},${MTOP})` });
+  const arrows = sv("g", {},
+    sv("line", { x1: MG + 8, y1: MTOP + MG / 2, x2: MX.lens - 8, y2: MTOP + MG / 2, class: "pc-mc-arrow" }),
+    sv("line", { x1: MX.lens + 9 * LENS.cell + 8, y1: MTOP + MG / 2, x2: MX.output - 8, y2: MTOP + MG / 2, class: "pc-mc-arrow" }));
+  const feedback = sv("path", { class: "pc-mc-arrow pc-mc-feedback" });
+  const feedbackText = sv("text", { class: "pc-mc-note", "text-anchor": "middle" });
+  svg.append(lensG, arrows, gin.g, gout.g, feedback, feedbackText);
+
+  // ---------------------------------------------------------------- controls
+  const archSeg = seg([["masked", "PixelCNN", "one stack of masked convolutions"],
+                       ["gated", "Gated PixelCNN", "vertical + horizontal stacks"]], st.arch,
+                      (v) => { st.arch = v; st.flips.clear(); refresh(); });
+  const modeSeg = seg([["train", "Training · 1 pass"], ["gen", "Generation · 784 passes"]], st.mode,
+                      (v) => { st.mode = v; refresh(); });
+  const viewSeg = seg([["p", "p(xᵢ = 1)"], ["loss", "−log p(xᵢ)"], ["delta", "change after flips"]], st.view,
+                      (v) => { st.view = v; draw(); });
+  const digitRow = h("div", { class: "pc-row pc-mc-digits" });
+  const depthVal = h("span", { class: "pc-value" });
+  const depthSlider = h("input", { type: "range", min: "1", max: String(DEFAULT_CFG.layers), step: "1",
+                                   value: String(st.depth), class: "pc-slider", "aria-label": "layers",
+                                   oninput: () => { st.depth = +depthSlider.value; draw(); } });
+  const blindBtn = h("button", { type: "button", class: "pc-btn", onclick: () => flipBlind() }, "Flip every blind-spot pixel");
+  const resetBtn = h("button", { type: "button", class: "pc-btn", onclick: () => { st.flips.clear(); refresh(); } }, "Undo flips");
+  const playBtn = h("button", { type: "button", class: "pc-btn pc-primary", onclick: () => togglePlay() }, "Play");
+  const stepBtn = h("button", { type: "button", class: "pc-btn", onclick: () => { pause(); setT(st.t + 1); } }, "Step");
+  const newBtn = h("button", { type: "button", class: "pc-btn", onclick: () => { st.seed++; refresh(); } }, "New sample");
+  const speedSeg = seg([["slow", "slow"], ["normal", "normal"], ["fast", "fast"]], st.speed, (v) => { st.speed = v; });
+  const tSlider = h("input", { type: "range", min: "0", max: String(N), step: "1", value: "0", class: "pc-slider pc-mc-scrub",
+                               "aria-label": "passes done", oninput: () => { pause(); setT(+tSlider.value); } });
+  const trainCtl = h("div", { class: "pc-row" }, blindBtn, resetBtn);
+  const genCtl = h("div", { class: "pc-col" }, h("div", { class: "pc-row" }, playBtn, stepBtn, newBtn, speedSeg.el), tSlider);
+  const viewBox = h("div", {}, h("div", { class: "pc-label" }, "output shows"), viewSeg.el);
+
+  const statPixel = h("div", { class: "pc-stats" }), statField = h("div", { class: "pc-stats" });
+  const passes = h("span", { class: "pc-counter" }, "1"), passesOf = h("span", { class: "pc-counter-of" });
+  const passNote = h("div", { class: "pc-muted pc-small" });
+  const caption = h("p", { class: "pc-small pc-explain" });
+  const swatch = (cls, text) => h("span", { class: "pc-key" }, h("i", { class: cls }), text);
+  const legend = h("div", { class: "pc-legend pc-mc-legend" });
+
+  // ---------------------------------------------------------------- computing outputs
+  function stopJob() { if (job) job.stop(); job = null; }
+  function refresh() {
+    stopJob();
+    pause();
+    outputs = deltas = gen = null;
+    busyMsg = "";
+    const net = nets[st.arch];
+    const c = cfg();
+    depthSlider.max = String(c.layers);
+    if (st.depth > c.layers) st.depth = c.layers;
+    if (net && examples) {
+      const y = label();
+      if (st.mode === "train") {
+        const key = `${st.arch}:${st.idx}`;
+        const withBase = (base) => {
+          if (!st.flips.size) { outputs = base; draw(); return; }
+          busyMsg = "running the forward pass…";
+          draw();
+          const known = new Uint8Array(N).fill(1);
+          job = runChunked(sampler(net, { y, x0: image(), known }), (steps) => {
+            job = null;
+            busyMsg = "";
+            outputs = steps;
+            deltas = steps.map((s, q) => s.p - base[q].p);
+            if (st.view === "p") { st.view = "delta"; viewSeg.set("delta"); }
+            draw();
+          });
+        };
+        if (cache.has(key)) withBase(cache.get(key));
+        else {
+          busyMsg = "running the forward pass…";
+          const known = new Uint8Array(N).fill(1);
+          job = runChunked(sampler(net, { y, x0: image(), known }), (steps) => {
+            job = null;
+            cache.set(key, steps);
+            busyMsg = "";
+            withBase(steps);
+          });
+        }
+      } else {
+        busyMsg = "sampling…";
+        const seed = st.seed, rand = mulberry32(seed * 7919 + st.idx);
+        job = runChunked(sampler(net, { y, rand }), (steps) => {
+          job = null;
+          busyMsg = "";
+          gen = steps;
+          setT(0);
+          play();
+        });
+      }
+    }
+    draw();
+  }
+
+  function flipBlind() {
+    const f = field(st.arch, st.target);
+    let n = 0;
+    for (let q = 0; q < st.target; q++) if (!f.all[q]) { st.flips.add(q); n++; }
+    if (n) { st.pinned = true; refresh(); }
+  }
+
+  // ---------------------------------------------------------------- generation playback
+  function setT(t) {
+    st.t = Math.max(0, Math.min(N, t));
+    tSlider.value = String(st.t);
+    st.target = Math.max(0, Math.min(N - 1, st.t - 1));
+    draw();
+  }
+  function pause() {
+    st.playing = false;
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+    playBtn.textContent = "Play";
+  }
+  function play() {
+    if (!gen) return;
+    if (st.t >= N) setT(0);
+    st.playing = true;
+    playBtn.textContent = "Pause";
+    let prev = performance.now(), budget = 0;
+    const frame = () => {
+      if (!st.playing) return;
+      const now = performance.now();
+      budget += ((now - prev) / 1000) * GEN_RATE[st.speed];
+      prev = now;
+      const n = Math.floor(budget);
+      if (n > 0) { budget -= n; setT(st.t + n); }
+      if (st.t >= N) { pause(); return; }
+      raf = requestAnimationFrame(frame);
+    };
+    raf = requestAnimationFrame(frame);
+  }
+  function togglePlay() { if (st.playing) pause(); else play(); }
+
+  // ---------------------------------------------------------------- drawing
+  function inputValue(q) {
+    if (!examples) return -1;
+    if (st.mode === "train") return image()[q];
+    if (!gen) return -1;
+    return q < st.t ? gen[q].val : -1;
+  }
+  function outputOf(q) {
+    if (st.mode === "train") return outputs ? outputs[q] : null;
+    return gen && q < st.t ? gen[q] : null;
+  }
+  const gray = (v) => `rgb(${v},${v},${v})`;
 
   function draw() {
-    layerVal.textContent = String(st.layers);
-    const { cat, n } = categories();
-    const col = {
-      target: cssVar(root, "--pc-target", "#1f2328"), rf: cssVar(root, "--pc-rf", "#2a78d6"),
-      later: cssVar(root, "--pc-later", "#cfdcee"), blind: cssVar(root, "--pc-blind", "#e34948"),
-      future: cssVar(root, "--pc-future", "#f3f4f6"), line: cssVar(root, "--pc-gridline", "#ffffff"),
-    };
-    const ctx = canvas.getContext("2d");
-    ctx.fillStyle = col.line;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    for (let q = 0; q < cat.length; q++) {
-      ctx.fillStyle = col[cat[q]];
-      ctx.fillRect((q % BS_N) * cell + 1, ((q / BS_N) | 0) * cell + 1, cell - 2, cell - 2);
+    const net = nets[st.arch], c = cfg(), t = st.target, f = field(st.arch, t);
+    const x = st.mode === "train" ? image() : null;
+    depthVal.textContent = `${st.depth} of ${c.layers}`;
+    archSeg.set(st.arch);
+    modeSeg.set(st.mode);
+    archSeg.setDisabled(false);
+
+    // input grid: pixels, then receptive field of xᵢ
+    const unknownFill = cssVar(root, "--pc-unknown", PX_UNKNOWN);
+    const n = { past: t, rf: 0, later: 0, blind: 0, flipSeen: 0, flipBlind: 0 };
+    for (let q = 0; q < N; q++) {
+      const v = x ? x[q] : inputValue(q);
+      gin.px[q].style.fill = v < 0 ? unknownFill : v ? PX_ON : PX_OFF;
+      let cls;
+      if (q === t) cls = "pc-mc-none";
+      else if (q > t) cls = "pc-mc-future";
+      else if (f.depth[q] && f.depth[q] <= st.depth) { cls = "pc-mc-rf"; n.rf++; }
+      else if (f.all[q]) { cls = "pc-mc-later"; n.later++; }
+      else { cls = "pc-mc-blind"; n.blind++; }
+      if (st.mode === "train" && st.flips.has(q)) {
+        cls += " pc-mc-flipped";
+        if (q < t) { if (f.all[q]) n.flipSeen++; else n.flipBlind++; }
+      }
+      gin.ov[q].setAttribute("class", cls);
     }
-    const name = st.kind === "gated" ? "Gated PixelCNN" : "PixelCNN";
-    stats.replaceChildren(
-      h("div", {}, h("b", {}, String(n.past)), " pixels come before xᵢ, so p(xᵢ | x<ᵢ) may use all of them."),
-      h("div", {}, h("b", {}, String(n.rf)), ` of them are in the receptive field of ${st.layers} layer${st.layers > 1 ? "s" : ""}.`),
-      h("div", { class: n.blind ? "pc-bad" : "pc-good" },
-        h("b", {}, String(n.blind)),
-        n.blind ? ` can never be reached, however deep the ${name}: a blind spot.`
-                : ` are out of reach for good: the ${name} has no blind spot.`));
-    caption.textContent = st.kind === "gated"
-      ? "Vertical stack: everything above, growing to both sides. Horizontal stack: the current row, to the left. " +
-        "The vertical stack is shifted down one row before it feeds the horizontal stack, so neither ever sees xᵢ or later pixels."
-      : "Each masked 3×3 layer looks up-left, up, up-right and left. Stacking grows the field diagonally, " +
-        "so the pixels above and to the right of that diagonal are never used, even though they come earlier.";
+    for (const g of [gin, gout]) {
+      g.cursor.setAttribute("x", (t % W) * MC);
+      g.cursor.setAttribute("y", ((t / W) | 0) * MC);
+    }
+
+    // output grid
+    const view = st.mode === "train" ? st.view : "p";
+    for (let q = 0; q < N; q++) {
+      const o = outputOf(q);
+      let fill;
+      if (!o) fill = unknownFill;
+      else if (view === "loss") {
+        const nll = bernNll(o.logit, x[q]), a = Math.min(1, nll / 4);
+        fill = `rgb(${Math.round(232 * a)},${Math.round(89 * a)},${Math.round(12 * a)})`;
+      } else if (view === "delta") {
+        const d = deltas ? Math.abs(deltas[q]) : 0;
+        fill = d === 0 ? "rgb(18,18,18)" : `rgba(227,73,72,${Math.max(0.25, Math.sqrt(d)).toFixed(3)})`;
+      } else fill = gray(Math.round(255 * o.p));
+      gout.px[q].style.fill = fill;
+    }
+
+    // titles
+    inTitle.textContent = st.mode === "train" ? `input: true digit x (y = ${label()})` : "input: samples so far";
+    outTitle.textContent = view === "loss" ? "output: −log p(xᵢ | x<ᵢ, y)"
+      : view === "delta" ? "output: |Δp| (black = exactly 0)" : "output: p(xᵢ = 1 | x<ᵢ, y)";
+
+    // feedback arrow (generation)
+    if (st.mode === "gen" && gen && st.t > 0) {
+      const j = st.t - 1, cx = (j % W) * MC + MC / 2, cy = MTOP + ((j / W) | 0) * MC + MC / 2;
+      // down out of the output grid, left under the lens, up into the input grid
+      const yb = MTOP + MG + 16;
+      feedback.setAttribute("d", `M${MX.output + cx},${cy + MC / 2} V${yb} H${MX.input + cx} V${cy + MC / 2 + 3}`);
+      feedback.style.display = "";
+      feedbackText.setAttribute("x", String((MX.output + MG) / 2));
+      feedbackText.setAttribute("y", String(yb + 14));
+      feedbackText.textContent = `x̂ᵢ ~ Bernoulli(${gen[j].p.toFixed(2)}) = ${gen[j].val}, fed back as input`;
+    } else {
+      feedback.style.display = "none";
+      feedbackText.textContent = "";
+    }
+    drawLens(c, x);
+
+    // readouts
+    const o = outputOf(t), r = (t / W) | 0, col = t % W;
+    const rows = [h("div", {}, h("b", {}, `xᵢ = (${r}, ${col})`), st.mode === "train"
+      ? `, true value ${x[t]}` : (o ? `, sampled ${o.val}` : ""))];
+    if (!net) rows.push(h("div", { class: "pc-muted" }, nets.gated
+      ? `No trained ${ARCH_NAME[st.arch]} in this bundle: the field and kernels are exact, outputs need runs/masked.`
+      : "Loading the models…"));
+    else if (busyMsg) rows.push(h("div", { class: "pc-muted" }, busyMsg));
+    else if (o) {
+      rows.push(h("div", {}, "p(xᵢ = 1 | x<ᵢ, y) = ", h("b", {}, o.p.toFixed(3))));
+      if (st.mode === "train") rows.push(h("div", {}, "−log p(xᵢ) = ", h("b", {}, fmt(bernNll(o.logit, x[t]), 3)), " nats"));
+      if (deltas) {
+        const d = deltas[t], seen = n.flipSeen, blind = n.flipBlind;
+        rows.push(h("div", { class: d === 0 && blind ? "pc-good" : "" }, "Δp at xᵢ = ",
+          h("b", {}, d === 0 ? "0 exactly" : d.toFixed(4)),
+          ` (flipped before xᵢ: ${seen} in its field, ${blind} in its blind spot)`));
+      }
+    }
+    statPixel.replaceChildren(...rows);
+    statField.replaceChildren(
+      h("div", {}, h("b", {}, String(n.past)), " pixels come before xᵢ."),
+      h("div", {}, h("b", {}, String(n.rf)), ` of them reach it through ${st.depth} layer${st.depth > 1 ? "s" : ""}.`),
+      h("div", { class: n.blind ? "pc-bad" : "pc-good" }, h("b", {}, String(n.blind)),
+        n.blind ? " never reach it, at any depth: the blind spot." : " are out of reach at full depth: no blind spot."));
+    blindBtn.disabled = !net || !examples || st.mode !== "train" || n.blind === 0;
+    blindBtn.title = n.blind ? "flip all the pixels in xᵢ's blind spot; xᵢ's output will not move" : "xᵢ has no blind spot";
+    resetBtn.disabled = !st.flips.size;
+    trainCtl.style.display = viewBox.style.display = st.mode === "train" ? "" : "none";
+    genCtl.style.display = st.mode === "gen" ? "" : "none";
+    playBtn.disabled = stepBtn.disabled = tSlider.disabled = !gen;
+    viewSeg.setDisabled(false);
+    viewSeg.set(st.view);
+
+    if (st.mode === "train") {
+      passes.textContent = "1";
+      passesOf.textContent = " forward pass";
+      const tot = outputs ? outputs.reduce((s, o2, q) => s + bernNll(o2.logit, x[q]), 0) : null;
+      passNote.replaceChildren(
+        "All 784 conditionals come out of one pass, because the true digit supplies every x<ᵢ at once. Loss ",
+        h("b", {}, `Σᵢ −log p(xᵢ | x<ᵢ, y) = ${fmt(tot)} nats`), ".");
+    } else {
+      passes.textContent = String(st.t);
+      passesOf.textContent = " / 784 forward passes";
+      passNote.textContent = "No true digit: every pass yields one conditional, the pixel is sampled from it and becomes " +
+        "input for the next pass, so the passes cannot run in parallel.";
+    }
+    const arch = st.arch === "masked"
+      ? `${ARCH_NAME.masked}: every layer is one ${c.k}×${c.k} masked convolution (the first, ${c.k_first}×${c.k_first}, ` +
+        "with mask A, which also hides xᵢ itself; the rest with mask B). Each layer looks up and to the left, so the field " +
+        "grows along a diagonal and the red wedge above-right is never used, even though those pixels come earlier. "
+      : `${ARCH_NAME.gated}: the vertical stack (blue) sees all rows above, growing to both sides; it is shifted down one ` +
+        "row before it feeds the horizontal stack (green), which sees the current row to the left. Together they reach " +
+        "every earlier pixel and never xᵢ or a later one. ";
+    caption.textContent = arch + (st.mode === "train"
+      ? "Training: the gradient of −log p(xᵢ) flows only into the blue pixels. Click input pixels to flip them, or flip " +
+        "the whole blind spot: the output at xᵢ does not move, to the last bit."
+      : "Generation: the outputs are the same function as in training, evaluated on the model's own samples instead of the true digit.");
+    legend.replaceChildren(
+      swatch("pc-k-rf", `reaches xᵢ within ${st.depth} layers`), swatch("pc-k-later", "reaches xᵢ with more layers"),
+      swatch("pc-k-blind pc-k-hatch", "earlier, never reaches xᵢ (blind spot)"), swatch("pc-k-future", "xᵢ and later: hidden by the masks"),
+      ...(st.arch === "gated" ? [swatch("pc-k-v", "vertical stack"), swatch("pc-k-h", "horizontal stack")] : []));
   }
 
-  function cellAt(e) {
-    const b = canvas.getBoundingClientRect();
-    const c = Math.floor(((e.clientX - b.left) / b.width) * BS_N);
-    const r = Math.floor(((e.clientY - b.top) / b.height) * BS_N);
-    return r >= 0 && r < BS_N && c >= 0 && c < BS_N ? [r, c] : null;
+  function drawLens(c, x) {
+    const t = st.target, r = (t / W) | 0, col = t % W, L = LENS, cs = L.cell;
+    const rows = L.r1 - L.r0 + 1, cols = L.c1 - L.c0 + 1, hgt = rows * cs, gap = 30;
+    lensG.replaceChildren();
+    const unknownFill = cssVar(root, "--pc-unknown", PX_UNKNOWN);
+    [[true, c.k_first], [false, c.k]].forEach(([first, k], d) => {
+      const g = lensG.appendChild(sv("g", { transform: `translate(0,${d * (hgt + gap)})` }));
+      for (let i = 0; i < rows; i++) for (let j = 0; j < cols; j++) {
+        const rr = r + L.r0 + i, cc = col + L.c0 + j, inside = rr >= 0 && rr < H && cc >= 0 && cc < W;
+        let fill = "var(--pc-surface)";
+        if (first && inside) {
+          const v = x ? x[rr * W + cc] : inputValue(rr * W + cc);
+          fill = v < 0 ? unknownFill : v ? PX_ON : PX_OFF;
+        }
+        const cell = sv("rect", { x: j * cs, y: i * cs, width: cs, height: cs, class: inside ? "pc-mc-lcell" : "pc-mc-lcell pc-mc-outside" });
+        cell.style.fill = fill;
+        g.append(cell);
+      }
+      for (const { di, dj, role } of footprint(st.arch, k, first)) {
+        const i = di - L.r0, j = dj - L.c0;
+        if (i < 0 || i >= rows || j < 0 || j >= cols) continue;
+        if (role === "masked") {
+          g.append(sv("path", { d: `M${j * cs + 4},${i * cs + 4} l${cs - 8},${cs - 8} M${j * cs + cs - 4},${i * cs + 4} l${8 - cs},${cs - 8}`,
+                                class: "pc-mc-x" }));
+        } else {
+          g.append(sv("rect", { x: j * cs + 1.5, y: i * cs + 1.5, width: cs - 3, height: cs - 3, class: `pc-mc-tap pc-mc-tap-${role}` }));
+        }
+      }
+      if (st.arch === "masked") {
+        const rk = k >> 1;
+        const i0 = Math.max(0, -rk - L.r0), i1 = Math.min(rows, rk - L.r0 + 1), j0 = Math.max(0, -rk - L.c0), j1 = Math.min(cols, rk - L.c0 + 1);
+        g.append(sv("rect", { x: j0 * cs, y: i0 * cs, width: (j1 - j0) * cs, height: (i1 - i0) * cs, class: "pc-mc-kernel" }));
+      }
+      g.append(sv("rect", { x: -L.c0 * cs, y: -L.r0 * cs, width: cs, height: cs, class: "pc-mc-lcursor" }));
+      g.append(sv("rect", { x: 0, y: 0, width: cols * cs, height: hgt, class: "pc-mc-frame" }));
+      const lbl = first ? "layer 1" : `layers 2–${c.layers}`;
+      const rk = k >> 1, lines = st.arch === "masked"
+        ? [`${lbl} · ${k}×${k} mask ${first ? "A" : "B"}`, first ? "centre hidden: xᵢ is no input" : "centre kept: xᵢ's own features"]
+        : [`${lbl} · v ${rk + 1}×${k} shifted`, first ? `h 1×${rk}, left of xᵢ only` : `h 1×${rk + 1}, incl. xᵢ's own features`];
+      if (!first) lines.push("(of the layer below)");
+      lines.forEach((text, n) => g.append(sv("text", { x: 0, y: hgt + 12 + 12 * n, class: n ? "pc-mc-note pc-mc-faint" : "pc-mc-note" }, text)));
+    });
   }
-  canvas.addEventListener("pointermove", (e) => {
-    if (st.pinned) return;
-    const rc = cellAt(e);
-    if (rc && (rc[0] !== st.target[0] || rc[1] !== st.target[1])) { st.target = rc; draw(); }
+
+  // ---------------------------------------------------------------- interaction
+  const cellAt = (gx, e) => {
+    const b = svg.getBoundingClientRect(), sc = b.width / (MX.output + MG);
+    const c = Math.floor(((e.clientX - b.left) / sc - gx) / MC), r = Math.floor(((e.clientY - b.top) / sc - MTOP) / MC);
+    return r >= 0 && r < H && c >= 0 && c < W ? r * W + c : null;
+  };
+  svg.addEventListener("pointermove", (e) => {
+    if (st.pinned || st.mode !== "train") return;
+    const q = cellAt(MX.output, e);
+    if (q != null && q !== st.target) { st.target = q; draw(); }
   });
-  canvas.addEventListener("click", (e) => {
-    const rc = cellAt(e);
-    if (!rc) return;
-    st.target = rc;
-    st.pinned = !st.pinned;
-    pinNote.textContent = st.pinned ? "pinned: click again to follow the mouse" : "hover to move xᵢ; click to pin it";
-    draw();
+  svg.addEventListener("click", (e) => {
+    if (st.mode !== "train") return;
+    const qo = cellAt(MX.output, e), qi = cellAt(MX.input, e);
+    if (qo != null) { st.target = qo; st.pinned = !st.pinned; draw(); hint(); }
+    else if (qi != null && examples && nets[st.arch]) {
+      if (st.flips.has(qi)) st.flips.delete(qi); else st.flips.add(qi);
+      st.pinned = true;
+      hint();
+      refresh();
+    }
   });
-  canvas.addEventListener("keydown", (e) => {
-    const d = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[e.key];
+  svg.addEventListener("keydown", (e) => {
+    const d = { ArrowUp: -W, ArrowDown: W, ArrowLeft: -1, ArrowRight: 1 }[e.key];
     if (!d) return;
     e.preventDefault();
-    st.target = [Math.min(BS_N - 1, Math.max(0, st.target[0] + d[0])),
-                 Math.min(BS_N - 1, Math.max(0, st.target[1] + d[1]))];
+    if (st.mode === "gen") { pause(); setT(st.t + (d > 0 ? 1 : -1) * Math.abs(d)); return; }
+    st.target = Math.max(0, Math.min(N - 1, st.target + d));
+    st.pinned = true;
     draw();
   });
-  const pinNote = h("div", { class: "pc-muted pc-small" }, "hover to move xᵢ; click to pin it");
+  const hintEl = h("div", { class: "pc-muted pc-small" });
+  function hint() {
+    hintEl.textContent = st.mode !== "train" ? "Play, step or drag the slider; xᵢ is the pixel just generated."
+      : st.pinned ? "xᵢ pinned: click the output to unpin. Click input pixels to flip them."
+      : "Hover the output to pick xᵢ, click to pin it. Click input pixels to flip them.";
+  }
+  modeSeg.el.addEventListener("click", hint);
 
-  const el = h("div", { class: "pc-main" },
-    h("div", { class: "pc-left" }, canvas, pinNote),
-    h("div", { class: "pc-right" },
-      h("div", { class: "pc-label" }, "architecture"), kindSeg.el,
-      h("div", { class: "pc-label pc-gap" }, "layers ", layerVal), slider,
-      h("div", { class: "pc-gap" }, stats),
-      h("div", { class: "pc-gap" }, legend),
-      caption));
+  function buildDigits() {
+    digitRow.replaceChildren();
+    if (!examples) return;
+    const per = examples.n / 10;
+    for (let d = 0; d < 10; d++) {
+      const i = d * per, x = examples.images.subarray(i * N, (i + 1) * N);
+      const cv = h("canvas", { class: "pc-thumb-img", width: W, height: H });
+      const ctx = cv.getContext("2d"), img = ctx.createImageData(W, H);
+      for (let p = 0; p < N; p++) {
+        const v = x[p] ? 255 : 0;
+        img.data[4 * p] = img.data[4 * p + 1] = img.data[4 * p + 2] = v;
+        img.data[4 * p + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      digitRow.append(h("button", {
+        type: "button", class: "pc-mc-digit" + (i === st.idx ? " pc-on" : ""), title: `test digit ${d}`,
+        "aria-pressed": String(i === st.idx),
+        onclick: () => { st.idx = i; st.flips.clear(); buildDigits(); refresh(); },
+      }, cv));
+    }
+  }
+
+  const el = h("div", {},
+    h("div", { class: "pc-row pc-mc-controls" },
+      h("div", {}, h("div", { class: "pc-label" }, "model"), archSeg.el),
+      h("div", {}, h("div", { class: "pc-label" }, "process"), modeSeg.el),
+      h("div", {}, h("div", { class: "pc-label" }, "test digit"), digitRow)),
+    svg,
+    h("div", { class: "pc-mc-under" },
+      h("div", { class: "pc-mc-col" }, hintEl,
+        h("div", { class: "pc-label pc-gap-sm" }, "receptive field after ", depthVal), depthSlider,
+        h("div", { class: "pc-gap-sm" }, statField), h("div", { class: "pc-gap-sm" }, legend)),
+      h("div", { class: "pc-mc-col" }, viewBox, h("div", { class: "pc-gap-sm" }, statPixel),
+        h("div", { class: "pc-gap-sm" }, trainCtl, genCtl),
+        h("div", { class: "pc-gap-sm pc-counter-box" }, h("div", {}, passes, passesOf), passNote))),
+    caption);
+  hint();
   draw();
-  return { el, redraw: draw, set(o) { Object.assign(st, o); kindSeg.set(st.kind); slider.value = st.layers; draw(); } };
+  return {
+    el,
+    redraw: draw,
+    stop: pause,
+    attach(n, ex) {
+      nets = n;
+      examples = ex;
+      if (ex) st.idx = 7 * (ex.n / 10);
+      if (!nets.masked) st.arch = "gated";
+      fieldCache.clear();
+      buildDigits();
+      refresh();
+    },
+    set(o) { Object.assign(st, o); refresh(); },
+  };
 }
 
 // ------------------------------------------------------------------ tab 2: sampling
@@ -793,7 +1295,7 @@ export async function mount(el, source, opts = {}) {
   el.replaceChildren();
   const root = h("div", { class: "pc-root" });
   el.append(root);
-  const tabDefs = [["blind", "1 · Blind spot"], ["sample", "2 · Sampling"], ["inpaint", "3 · Inpainting"]];
+  const tabDefs = [["blind", "1 · Masked convolution"], ["sample", "2 · Sampling"], ["inpaint", "3 · Inpainting"]];
   const panels = {};
   const tabBtns = tabDefs.map(([id, label]) => h("button", {
     type: "button", role: "tab", "aria-selected": "false", onclick: () => setTab(id),
@@ -803,7 +1305,7 @@ export async function mount(el, source, opts = {}) {
   const body = h("div", { class: "pc-body" });
   root.append(bar, body, info);
 
-  const tabs = { blind: blindSpotTab(root) };
+  const tabs = { blind: maskedConvTab(root) };
   panels.blind = tabs.blind.el;
   const placeholder = (msg) => h("div", { class: "pc-placeholder pc-muted" }, msg);
   panels.sample = placeholder("Loading model…");
@@ -830,12 +1332,15 @@ export async function mount(el, source, opts = {}) {
   try {
     const manifest = await source.getManifest();
     const net = new Net(manifest, await source.getBuffer(manifest.weights));
+    const mk = manifest.masked;
+    const masked = mk ? new MaskedNet(mk, await source.getBuffer(mk.weights), manifest.dtype, manifest.null_class) : null;
     let examples = null;
     if (manifest.examples) {
       const e = manifest.examples;
       examples = { n: e.n, images: new Uint8Array(await source.getBuffer(e.images)),
                    labels: new Uint8Array(await source.getBuffer(e.labels)) };
     }
+    tabs.blind.attach({ gated: net, masked }, examples);
     tabs.sample = samplingTab(root, net);
     panels.sample = tabs.sample.el;
     if (examples) {
@@ -848,10 +1353,13 @@ export async function mount(el, source, opts = {}) {
     info.textContent = `Model: class-conditional Gated PixelCNN, ${c.layers} layers × ${c.channels} channels, ` +
       `binarized MNIST` + (m ? `, test −log p(x | y) = ${fmt(m.test)} nats (${fmt(m.test / (784 * Math.LN2), 4)} bits/dim), ` +
       `${fmt(m.test_uncond)} nats with no class, after ${m.epoch} epochs.` : ".") +
+      (mk ? ` Tab 1 also runs the original PixelCNN (one masked stack, ${mk.config.layers} layers)` +
+           (mk.metrics ? `, test −log p(x | y) = ${fmt(mk.metrics.test)} nats after ${mk.metrics.epoch} epochs.` : ".")
+         : " No original PixelCNN in this bundle (train runs/masked), so tab 1 shows its architecture only.") +
       " Runs in your browser.";
     setTab(current);
   } catch (err) {
-    info.textContent = "Could not load the model: " + err.message + ". The blind-spot tab works without it.";
+    info.textContent = "Could not load the model: " + err.message + ". Tab 1 still shows the architecture.";
     info.classList.add("pc-bad");
   }
   return {
