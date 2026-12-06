@@ -1,5 +1,5 @@
-// Gated PixelCNN demo: masked convolution and the blind spot, class-conditional sampling and
-// inpainting, in the browser.
+// Gated PixelCNN demo: masked convolution, how the blind spot forms, class-conditional sampling,
+// inpainting and the kernels as the code builds them, in the browser.
 //
 // One file, no build step, used two ways:
 //   - notebook:    anywidget default export (data arrives through traitlets)
@@ -337,6 +337,130 @@ export function receptiveField(kind, layers, h, w, r0, c0, k = 3, kFirst = k) {
     vs = spread(vp, vTaps);
   }
   return kind === "original" ? hs : or(hs, vs);
+}
+
+/** The inputs one node reads in layer l: [di, dj, stream below] (see hopPaths). */
+function hopMoves(kind, l, s, k, kFirst) {
+  const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+  const kk = l === 1 ? kFirst : k, r = kk >> 1, out = [], below = l === 1 ? "x" : null;
+  const hTaps = range(-r, l === 1 ? -1 : 0);
+  if (kind === "original") {
+    for (const di of range(-r, -1)) for (const dj of range(-r, r)) out.push([di, dj, below || "h"]);
+    for (const dj of hTaps) out.push([0, dj, below || "h"]);
+  } else if (s === "h") {
+    for (const dj of hTaps) out.push([0, dj, below || "h"]);
+    for (const di of range(-r, 0)) for (const dj of range(-r, r)) out.push([di - 1, dj, below || "v"]);
+  } else {
+    for (const di of range(-r, 0)) for (const dj of range(-r, r)) out.push([di, dj, below || "v"]);
+  }
+  return out;
+}
+
+/**
+ * The other direction of hopPaths: where the information of input pixel q is after each layer.
+ * Returns [{h, v}] for layers 1..layers, Uint8Array(h * w) each (v null for "original"):
+ * the nodes of that layer's output whose value depends on x[q].
+ */
+export function forwardReach(kind, layers, h, w, q, k = 3, kFirst = k) {
+  const n = h * w, streams = kind === "gated" ? ["h", "v"] : ["h"], out = [];
+  let prev = null;
+  for (let l = 1; l <= layers; l++) {
+    const cur = { h: new Uint8Array(n), v: kind === "gated" ? new Uint8Array(n) : null };
+    for (const s of streams) {
+      const mv = hopMoves(kind, l, s, k, kFirst);
+      for (let p = 0; p < n; p++) {
+        const r = (p / w) | 0, c = p % w;
+        for (const [di, dj, s2] of mv) {
+          const rr = r + di, cc = c + dj;
+          if (rr < 0 || rr >= h || cc < 0 || cc >= w) continue;
+          const u = rr * w + cc;
+          if (s2 === "x" ? u === q : prev[s2][u]) { cur[s][p] = 1; break; }
+        }
+      }
+    }
+    out.push(cur);
+    prev = cur;
+  }
+  return out;
+}
+
+/**
+ * xᵢ's cone in every layer: for the output at (r0, c0) after `layers` layers, the nodes of each
+ * layer's output it depends on. Returns out[l], l = 0..layers: {h, v, x} Uint8Arrays (out[0].x is
+ * receptiveField(kind, layers, ...); v stays empty for "original").
+ */
+export function backwardCone(kind, layers, h, w, r0, c0, k = 3, kFirst = k) {
+  const n = h * w, out = new Array(layers + 1), blank = () => ({ h: new Uint8Array(n), v: new Uint8Array(n), x: new Uint8Array(n) });
+  let cur = blank();
+  cur.h[r0 * w + c0] = 1;
+  out[layers] = cur;
+  for (let l = layers; l >= 1; l--) {
+    const next = blank();
+    for (const s of ["h", "v"]) {
+      const mv = hopMoves(kind, l, s, k, kFirst);
+      for (let p = 0; p < n; p++) {
+        if (!cur[s][p]) continue;
+        const r = (p / w) | 0, c = p % w;
+        for (const [di, dj, s2] of mv) {
+          const rr = r + di, cc = c + dj;
+          if (rr >= 0 && rr < h && cc >= 0 && cc < w) next[s2][rr * w + cc] = 1;
+        }
+      }
+    }
+    out[l - 1] = next;
+    cur = next;
+  }
+  return out;
+}
+
+/**
+ * The hop graph behind receptiveField(): for every input pixel, the fewest layers through which
+ * it reaches the output at (r0, c0), and one such path. Each layer is one hop:
+ *   original  out(p) reads p + (di, dj) of the layer below: rows above (dj in -r..r) and the
+ *             current row to the left (layer 1, mask A) or left and p itself (mask B).
+ *   gated     an h node reads h at p + (0, dj), dj in -r..0 (-r..-1 in layer 1), and v at
+ *             p + (-1 + di, dj), di in -r..0 (the vertical stack, shifted down one row);
+ *             a v node reads v at p + (di, dj), di in -r..0, dj in -r..r (its own row too).
+ * Layer 1 reads the image x for both stacks. Returns {depth: Uint8Array (0: not within
+ * maxLayers), path: Array of [{layer, stream: "h" | "v" | "x", pos}] from the output down, or null}.
+ */
+export function hopPaths(kind, maxLayers, h, w, r0, c0, k = 3, kFirst = k) {
+  const n = h * w, depth = new Uint8Array(n), path = new Array(n).fill(null);
+  const moves = (l, s) => hopMoves(kind, l, s, k, kFirst);
+  const target = r0 * w + c0;
+  for (let L = 1; L <= maxLayers; L++) {
+    // levels[l]: Map "stream:pos" -> parent key, for the nodes of layer l reachable from the top
+    let cur = new Map([[`h:${target}`, null]]);
+    const levels = [cur];
+    for (let l = L; l >= 1; l--) {
+      const next = new Map();
+      for (const key of cur.keys()) {
+        const [s, ps] = key.split(":"), p = +ps, r = (p / w) | 0, c = p % w;
+        for (const [di, dj, s2] of moves(l, s)) {
+          const rr = r + di, cc = c + dj;
+          if (rr < 0 || rr >= h || cc < 0 || cc >= w) continue;
+          const k2 = `${s2}:${rr * w + cc}`;
+          if (!next.has(k2)) next.set(k2, key);
+        }
+      }
+      levels.push(next);
+      cur = next;
+    }
+    for (const key of cur.keys()) {
+      const q = +key.split(":")[1];
+      if (depth[q]) continue;
+      depth[q] = L;
+      const steps = [];
+      let kk = key;
+      for (let i = levels.length - 1; i >= 0; i--) {
+        const [s, ps] = kk.split(":");
+        steps.push({ layer: L - i, stream: s, pos: +ps });
+        kk = levels[i].get(kk);
+      }
+      path[q] = steps.reverse();
+    }
+  }
+  return { depth, path };
 }
 
 // ------------------------------------------------------------------ DOM helpers
@@ -1042,7 +1166,329 @@ function maskedConvTab(root) {
   };
 }
 
-// ------------------------------------------------------------------ tab 2: sampling
+// ------------------------------------------------------------------ tab 2: blind spot, step by step
+// How the blind spot forms, hop by hop: every layer moves information one kernel tap. The numbers
+// are each pixel's fewest layers to reach xᵢ (hopPaths, checked against receptiveField and the
+// PyTorch gradients); hovering a pixel draws one shortest path, in both architectures at once.
+const BS = { rows: 7, cols: 15, cell: 20, x0: 12, y0: 26 };
+BS.r0 = BS.rows - 1;
+BS.c0 = BS.cols >> 1;
+BS.t = BS.r0 * BS.cols + BS.c0;
+const BS_SAT = 2 * (BS.rows + BS.cols);           // enough layers to reach everything reachable
+
+function blindSpotTab(root) {
+  const st = { layers: 3, hover: (BS.r0 - 2) * BS.cols + BS.c0 + 5, pinned: false, playing: false };
+  let timer = 0;
+  const kinds = [
+    { kind: "original", name: "PixelCNN", sub: "one stack of masked 3×3 convolutions" },
+    { kind: "gated", name: "Gated PixelCNN", sub: "vertical + horizontal stacks, 3×3" },
+  ];
+  kinds.forEach((K) => { K.hp = hopPaths(K.kind, BS_SAT, BS.rows, BS.cols, BS.r0, BS.c0, 3, 3); });
+
+  const layerVal = h("span", { class: "pc-value" });
+  const slider = h("input", { type: "range", min: "1", max: "12", step: "1", value: String(st.layers), class: "pc-slider",
+                              "aria-label": "layers", oninput: () => { stop(); st.layers = +slider.value; draw(); } });
+  const playBtn = h("button", { type: "button", class: "pc-btn pc-primary", onclick: () => (st.playing ? stop() : play()) }, "Play 1 → 12");
+  const caption = h("p", { class: "pc-small pc-explain" });
+  const at = (q) => [((q / BS.cols) | 0) - BS.r0, (q % BS.cols) - BS.c0];   // (di, dj) from xᵢ
+  const off = (d, axis) => (d === 0 ? axis : d > 0 ? `${axis}+${d}` : `${axis}−${-d}`);
+
+  // ---------------------------------------------------------------- one panel
+  let uid = 0;
+  function panel(K) {
+    const id = `pc-bs${++uid}`, cs = BS.cell, gw = BS.cols * cs, gh = BS.rows * cs;
+    const svg = sv("svg", { class: "pc-bs", viewBox: `0 0 ${gw + 2 * BS.x0} ${BS.y0 + gh + 74}`, role: "img",
+                            "aria-label": `${K.name}: layers needed for each earlier pixel to reach xᵢ` });
+    const marker = (name, cls) => sv("marker", { id: `${id}-${name}`, viewBox: "0 0 10 10", refX: "8", refY: "5",
+      markerWidth: "5", markerHeight: "5", orient: "auto-start-reverse" }, sv("path", { d: "M0,0 L10,5 L0,10 z", class: cls }));
+    svg.append(sv("defs", {},
+      sv("pattern", { id: `${id}-hatch`, width: "5", height: "5", patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" },
+        sv("rect", { width: "5", height: "5", class: "pc-mc-blindbg" }),
+        sv("line", { x1: "0", y1: "0", x2: "0", y2: "5", class: "pc-mc-hatchline" })),
+      marker("v", "pc-bs-head-v"), marker("h", "pc-bs-head-h"), marker("k", "pc-bs-head-k")));
+    svg.append(sv("text", { x: BS.x0, y: 14, class: "pc-mc-title" }, `${K.name} · ${K.sub}`));
+    const g = svg.appendChild(sv("g", { transform: `translate(${BS.x0},${BS.y0})` }));
+    const rects = [], nums = [];
+    for (let q = 0; q < BS.rows * BS.cols; q++) {
+      const x = (q % BS.cols) * cs, y = ((q / BS.cols) | 0) * cs;
+      rects.push(g.appendChild(sv("rect", { x, y, width: cs, height: cs })));
+      nums.push(g.appendChild(sv("text", { x: x + cs / 2, y: y + cs / 2 + 3.5, class: "pc-bs-num", "text-anchor": "middle" })));
+    }
+    g.append(sv("rect", { x: 0, y: 0, width: gw, height: gh, class: "pc-mc-frame" }));
+    if (K.kind === "original") {
+      // reachable iff at most d columns right of xᵢ when d rows up: a staircase at slope 1
+      let d = `M${(BS.c0 + 1) * cs},${gh - cs}`;
+      for (let up = 1; up < BS.rows; up++) {
+        const x = Math.min(gw, (BS.c0 + up + 1) * cs), y = (BS.r0 - up + 1) * cs;
+        d += ` V${y} H${x}`;
+      }
+      d += ` V0`;
+      g.append(sv("path", { d, class: "pc-bs-edge" }));
+    }
+    const pathG = g.appendChild(sv("g", {}));
+    const hoverBox = g.appendChild(sv("rect", { width: cs, height: cs, class: "pc-bs-hover" }));
+    g.append(sv("rect", { x: BS.c0 * cs, y: BS.r0 * cs, width: cs, height: cs, class: "pc-mc-lcursor" }));
+    g.append(sv("text", { x: BS.c0 * cs + cs / 2, y: BS.r0 * cs + cs / 2 + 3.5, class: "pc-bs-num pc-bs-xi", "text-anchor": "middle" }, "xᵢ"));
+    svg.append(glyph(K, id, BS.y0 + gh + 14));
+
+    const readout = h("div", { class: "pc-small pc-bs-read" }), stats = h("div", { class: "pc-small pc-bs-stats" });
+    const cellAt = (e) => {
+      const b = svg.getBoundingClientRect(), sc = b.width / (gw + 2 * BS.x0);
+      const c = Math.floor(((e.clientX - b.left) / sc - BS.x0) / cs), r = Math.floor(((e.clientY - b.top) / sc - BS.y0) / cs);
+      return r >= 0 && r < BS.rows && c >= 0 && c < BS.cols ? r * BS.cols + c : null;
+    };
+    svg.addEventListener("pointermove", (e) => {
+      if (st.pinned) return;
+      const q = cellAt(e);
+      if (q != null && q !== st.hover) { st.hover = q; draw(); }
+    });
+    svg.addEventListener("click", (e) => {
+      const q = cellAt(e);
+      if (q == null) return;
+      st.hover = q;
+      st.pinned = !st.pinned;
+      draw();
+    });
+    const el = h("div", { class: "pc-bs-panel" }, svg, stats, readout);
+
+    function update() {
+      const { depth, path } = K.hp, L = st.layers;
+      const n = { past: 0, rf: 0, later: 0, blind: 0 };
+      for (let q = 0; q < rects.length; q++) {
+        const d = depth[q];
+        let cls, label = "";
+        if (q === BS.t) cls = "pc-bs-cell";
+        else if (q > BS.t) cls = "pc-bs-cell pc-bs-future";
+        else {
+          n.past++;
+          if (d && d <= L) { cls = d === L ? "pc-bs-cell pc-bs-rf pc-bs-new" : "pc-bs-cell pc-bs-rf"; label = String(d); n.rf++; }
+          else if (d) { cls = "pc-bs-cell pc-bs-later"; label = String(d); n.later++; }
+          else { cls = "pc-bs-cell"; n.blind++; rects[q].style.fill = `url(#${id}-hatch)`; }
+        }
+        rects[q].setAttribute("class", cls);
+        if (cls !== "pc-bs-cell" || q === BS.t || q > BS.t || d) rects[q].style.fill = "";
+        nums[q].textContent = q === BS.t ? "" : label;
+        nums[q].setAttribute("class", d && d <= L ? "pc-bs-num" : "pc-bs-num pc-bs-faint");
+      }
+      // the hovered pixel's shortest path, one arrow per layer (hops that stay put are not drawn)
+      pathG.replaceChildren();
+      const q = st.hover;
+      hoverBox.setAttribute("x", (q % BS.cols) * cs);
+      hoverBox.setAttribute("y", ((q / BS.cols) | 0) * cs);
+      const p = q < BS.t ? path[q] : null;
+      if (p) {
+        const ctr = (pos) => [(pos % BS.cols) * cs + cs / 2, ((pos / BS.cols) | 0) * cs + cs / 2];
+        for (let i = 0; i + 1 < p.length; i++) {
+          const a = p[i], b = p[i + 1];
+          if (a.pos === b.pos) continue;
+          const s = b.stream === "x" ? a.stream : b.stream, [x1, y1] = ctr(a.pos), [x2, y2] = ctr(b.pos);
+          const len = Math.hypot(x2 - x1, y2 - y1), sh = 6 / len;
+          const shift = K.kind === "gated" && a.stream === "h" && b.stream !== "h";
+          pathG.append(sv("line", { x1: x1 + (x2 - x1) * sh, y1: y1 + (y2 - y1) * sh, x2: x2 - (x2 - x1) * sh, y2: y2 - (y2 - y1) * sh,
+            class: `pc-bs-hop pc-bs-hop-${K.kind === "original" ? "v" : s}${shift ? " pc-bs-shift" : ""}`,
+            "marker-end": `url(#${id}-${K.kind === "original" ? "v" : s})` }));
+        }
+      }
+      const [di, dj] = at(q), where = `(${off(di, "r")}, ${off(dj, "c")})`;
+      let text;
+      if (q === BS.t) text = "xᵢ itself: no architecture may let it see itself.";
+      else if (q > BS.t) text = `${where} comes after xᵢ: hidden by design.`;
+      else if (!depth[q]) {
+        text = `${where}: no path. It is ${-di} row${-di > 1 ? "s" : ""} up and ${dj} columns right, but each layer moves at most ` +
+          `one column right, and only while moving one row up: at most ${-di} column${-di > 1 ? "s" : ""} right here. ` +
+          "More layers never help.";
+      } else {
+        const hops = p.slice(1).filter((s, i) => s.pos !== p[i].pos).length;
+        const counts = K.kind === "gated" ? describeGated(p) : "";
+        text = `${where}: ${depth[q]} layer${depth[q] > 1 ? "s" : ""} (${hops} moving hop${hops === 1 ? "" : "s"})` +
+          (depth[q] > L ? `, more than the ${L} shown.` : ".") + counts;
+      }
+      readout.textContent = text;
+      stats.replaceChildren(
+        h("b", {}, String(n.rf)), ` of ${n.past} earlier pixels reach xᵢ within ${L} layer${L > 1 ? "s" : ""}; `,
+        h("span", { class: n.blind ? "pc-bad" : "pc-good" }, h("b", {}, String(n.blind)), n.blind ? " never do" : " never do: no blind spot"),
+        ".");
+    }
+    return { el, update };
+  }
+
+  function describeGated(p) {
+    let h1 = 0, v = 0, shifted = false;
+    for (let i = 0; i + 1 < p.length; i++) {
+      const a = p[i], b = p[i + 1];
+      if (a.stream === "h" && b.stream !== "h" && b.stream !== "x") shifted = true;
+      if (a.pos === b.pos) continue;
+      if ((b.stream === "x" ? a.stream : b.stream) === "h") h1++; else v++;
+    }
+    return shifted || v ? ` Horizontal stack ${h1} hop${h1 === 1 ? "" : "s"}, then shifted into the vertical stack, ${v} hop${v === 1 ? "" : "s"} there.`
+                        : ` Horizontal stack only, ${h1} hop${h1 === 1 ? "" : "s"} left.`;
+  }
+
+  /** The hops one layer allows, drawn as arrows from the output pixel. */
+  function glyph(K, id, y) {
+    const cs = 15, g = sv("g", { transform: `translate(${BS.x0},${y})` });
+    const box = (x0, y0, rows, cols, ri, ci) => {
+      const gg = g.appendChild(sv("g", { transform: `translate(${x0},${y0})` }));
+      for (let i = 0; i < rows; i++) for (let j = 0; j < cols; j++) {
+        gg.append(sv("rect", { x: j * cs, y: i * cs, width: cs, height: cs, class: "pc-k-bg" }));
+      }
+      gg.append(sv("rect", { x: ci * cs, y: ri * cs, width: cs, height: cs, class: "pc-mc-lcursor" }));
+      const arrow = (di, dj, s, extra = "") => {
+        const x1 = ci * cs + cs / 2, y1 = ri * cs + cs / 2, x2 = x1 + dj * cs * 0.78, y2 = y1 + di * cs * 0.78;
+        gg.append(sv("line", { x1, y1, x2, y2, class: `pc-bs-hop pc-bs-hop-${s}${extra}`, "marker-end": `url(#${id}-${s})` }));
+      };
+      return arrow;
+    };
+    const text = (x, yy, s, cls = "pc-mc-note") => g.append(sv("text", { x, y: yy, class: cls }, s));
+    if (K.kind === "original") {
+      const arrow = box(0, 0, 2, 3, 1, 1);
+      arrow(-1, -1, "v"); arrow(-1, 0, "v"); arrow(-1, 1, "v"); arrow(0, -1, "v");
+      g.append(sv("text", { x: 2 * cs + cs / 2, y: cs + cs / 2 + 4, class: "pc-bs-missing", "text-anchor": "middle" }, "×"));
+      text(56, 9, "one layer = one hop: up-left, up,");
+      text(56, 21, "up-right or left (mask B: or stay).");
+      text(56, 33, "Right only while going up: the red");
+      text(56, 45, "staircase is as far as it gets.");
+    } else {
+      const av = box(0, 0, 2, 3, 1, 1);
+      av(-1, -1, "v"); av(-1, 0, "v"); av(-1, 1, "v"); av(0, -1, "v"); av(0, 1, "k");
+      text(0, 45, "vertical stack v", "pc-mc-note pc-bs-v");
+      const ah = box(100, 0, 2, 2, 1, 1);
+      ah(0, -1, "h"); ah(-1, 0, "v", " pc-bs-shift");
+      text(100, 45, "horizontal stack h", "pc-mc-note pc-bs-h");
+      text(206, 9, "v: up, or sideways");
+      text(206, 21, "on its own row.");
+      text(206, 33, "h: left, or v from the");
+      text(206, 45, "row above (dashed).");
+    }
+    return g;
+  }
+
+  // ---------------------------------------------------------------- unrolled, layer by layer
+  // Columns are layers. Colour: the nodes of that layer that carry the hovered pixel's information
+  // (forwardReach); grey: the nodes that still feed xᵢ after the slider's L layers (backwardCone);
+  // orange: both. A pixel reaches xᵢ exactly when the two meet in every layer.
+  const unroll = h("div", { class: "pc-bs-unroll" });
+  const fwdCache = new Map();
+  const fwd = (kind, q) => {
+    const key = `${kind}:${q}`;
+    if (!fwdCache.has(key)) fwdCache.set(key, forwardReach(kind, BS_SAT, BS.rows, BS.cols, q, 3, 3));
+    return fwdCache.get(key);
+  };
+  const swatchBs = (cls, text) => h("span", { class: "pc-key" }, h("i", { class: cls }), text);
+  function drawUnrolled() {
+    const q = st.hover, L = st.layers, n = BS.rows * BS.cols;
+    const [di, dj] = at(q), where = `(${off(di, "r")}, ${off(dj, "c")})`;
+    if (q >= BS.t) {
+      unroll.replaceChildren(h("div", { class: "pc-label" }, "Layer by layer"),
+        h("p", { class: "pc-muted pc-small" }, "Hover or click a pixel before xᵢ to follow its information through the layers."));
+      return;
+    }
+    const mc = 6, gw = BS.cols * mc, gh = BS.rows * mc, lab = 78, pitch = gw + 12, rowH = gh + 14, top = 14;
+    const rowsDef = [
+      { kind: "original", s: "h", label: ["PixelCNN", ""], cls: "v" },
+      { kind: "gated", s: "v", label: ["Gated", "vertical v"], cls: "v" },
+      { kind: "gated", s: "h", label: ["Gated", "horizontal h"], cls: "h" },
+    ];
+    const W_ = lab + (L + 1) * pitch, H_ = top + rowsDef.length * rowH;
+    const svg = sv("svg", { class: "pc-bs-unsvg", viewBox: `0 0 ${W_} ${H_}`, role: "img",
+                            "aria-label": `where ${where}'s information is after each layer` });
+    svg.style.maxWidth = `${Math.round(W_ * 2.2)}px`;
+    for (let l = 0; l <= L; l++) {
+      svg.append(sv("text", { x: lab + l * pitch, y: 9, class: "pc-mc-note" }, l === 0 ? "image x" : `layer ${l}`));
+    }
+    const cones = { original: backwardCone("original", L, BS.rows, BS.cols, BS.r0, BS.c0, 3, 3),
+                    gated: backwardCone("gated", L, BS.rows, BS.cols, BS.r0, BS.c0, 3, 3) };
+    rowsDef.forEach((R, ri) => {
+      const y0 = top + ri * rowH, F = fwd(R.kind, q), C = cones[R.kind];
+      R.label.forEach((t, i) => svg.append(sv("text", { x: 0, y: y0 + 11 + i * 11, class: i ? "pc-mc-note" : "pc-mc-title" }, t)));
+      for (let l = 0; l <= L; l++) {
+        const g = svg.appendChild(sv("g", { transform: `translate(${lab + l * pitch},${y0})` }));
+        for (let p = 0; p < n; p++) {
+          const info = l === 0 ? p === q : F[l - 1][R.s][p], cone = l === 0 ? C[0].x[p] : C[l][R.s][p];
+          let cls = "pc-bs-cell";
+          if (info && cone) cls += " pc-bs-meet";
+          else if (info) cls += ` pc-bs-info-${R.cls}`;
+          else if (cone) cls += " pc-bs-cone";
+          if (p > BS.t) cls += " pc-bs-dim";
+          g.append(sv("rect", { x: (p % BS.cols) * mc, y: ((p / BS.cols) | 0) * mc, width: mc, height: mc, class: cls }));
+        }
+        g.append(sv("rect", { x: BS.c0 * mc, y: BS.r0 * mc, width: mc, height: mc, class: "pc-bs-ximark" }));
+        g.append(sv("rect", { x: 0, y: 0, width: gw, height: gh, class: "pc-mc-frame" }));
+      }
+    });
+
+    // what it adds up to
+    const dO = kinds[0].hp.depth[q], dG = kinds[1].hp.depth[q];
+    let orig;
+    if (dO) {
+      orig = `reaches xᵢ after ${dO} layer${dO > 1 ? "s" : ""}` + (dO > L ? `, more than the ${L} shown` : "") +
+        ": colour and grey meet in every layer.";
+    } else {
+      const F = fwd("original", q);
+      let nearest = Infinity;
+      for (const lay of F) for (let c = BS.c0 + 1; c < BS.cols; c++) if (lay.h[BS.r0 * BS.cols + c]) nearest = Math.min(nearest, c - BS.c0);
+      orig = "never reaches xᵢ. Its information only moves down-left, down, down-right or right, " +
+        (isFinite(nearest)
+          ? `so it arrives on xᵢ's row at best ${nearest} column${nearest > 1 ? "s" : ""} to the right of xᵢ, and from there only moves further right.`
+          : "and leaves the window to the right before it comes down to xᵢ's row.") +
+        " In no layer does it touch the grey: no single layer is to blame, every layer has the same hops.";
+    }
+    const gated = dG
+      ? `reaches xᵢ after ${dG} layer${dG > 1 ? "s" : ""}` + (dG > L ? ` (more than the ${L} shown: raise the slider)` : "") +
+        ". The vertical stack can read its right neighbour, so information moves left along a row (the orange hop in the " +
+        "glyph); the shift down one row hands it to the horizontal stack, which carries it to xᵢ."
+      : "is not an earlier pixel.";
+    unroll.replaceChildren(
+      h("div", { class: "pc-label" }, `Layer by layer: where ${where}'s information is after each layer`),
+      h("div", { class: "pc-legend pc-bs-unlegend" },
+        swatchBs("pc-k-v", "carries it (PixelCNN, Gated v)"), swatchBs("pc-k-h", "carries it (Gated h)"),
+        swatchBs("pc-k-cone", `still feeds xᵢ at layer ${L}`), swatchBs("pc-k-meet", "both")),
+      svg,
+      h("p", { class: "pc-small" }, h("b", {}, "PixelCNN: "), `${where} ${orig}`),
+      h("p", { class: "pc-small" }, h("b", {}, "Gated PixelCNN: "), `${where} ${gated}`));
+  }
+
+  const panels = kinds.map(panel);
+  function draw() {
+    layerVal.textContent = `${st.layers}`;
+    slider.value = String(st.layers);
+    panels.forEach((p) => p.update());
+    drawUnrolled();
+    caption.textContent =
+      "Numbers: the fewest layers through which a pixel reaches xᵢ; each layer moves information by one kernel tap. " +
+      "In the PixelCNN every tap points up or left, and a tap that moves right also moves up, so the numbers spread along " +
+      "a 45° staircase and the hatched pixels above-right of it are never reached, at any depth. The Gated PixelCNN gives " +
+      "the vertical stack a kernel that covers its own row to both sides; that would see the future if it fed xᵢ directly, so " +
+      "it is shifted down one row first. With sideways hops allowed above xᵢ, every earlier pixel gets a number. " +
+      "Hover a pixel to see one shortest path in both models (click to pin). 3×3 kernels throughout for clarity; the trained " +
+      "models' 7×7 first layer (tab 5) reaches further per layer but leaves the same wedge.";
+  }
+  function stop() { st.playing = false; clearTimeout(timer); playBtn.textContent = "Play 1 → 12"; }
+  function play() {
+    st.playing = true;
+    playBtn.textContent = "Pause";
+    if (st.layers >= 12) st.layers = 0;
+    const tick = () => {
+      if (!st.playing) return;
+      st.layers++;
+      draw();
+      if (st.layers >= 12) { stop(); return; }
+      timer = setTimeout(tick, 650);
+    };
+    tick();
+  }
+
+  const el = h("div", {},
+    h("div", { class: "pc-row pc-bs-controls" },
+      h("div", { class: "pc-bs-slider" }, h("div", { class: "pc-label" }, "layers ", layerVal), slider), playBtn),
+    h("div", { class: "pc-bs-panels" }, ...panels.map((p) => p.el)),
+    unroll,
+    caption);
+  draw();
+  return { el, redraw: draw, stop };
+}
+
+// ------------------------------------------------------------------ tab 3: sampling
 function samplingTab(root, net) {
   const st = { y: 7, temperature: 1, speed: "normal", job: null };
   const canvas = imageCanvas();
@@ -1131,7 +1577,7 @@ function samplingTab(root, net) {
   return { el: wrap, stop, start, setClass(y) { st.y = y; classSeg.set(y); } };
 }
 
-// ------------------------------------------------------------------ tab 3: inpainting
+// ------------------------------------------------------------------ tab 4: inpainting
 function inpaintingTab(root, net, examples) {
   // split: row of the dashed line; rows above it are "top", rows from it on are "bottom"
   const st = { idx: 0, keep: "top", split: H / 2, y: examples.labels[0], speed: "normal", job: null };
@@ -1308,7 +1754,7 @@ function inpaintingTab(root, net, examples) {
   return { el, stop, start, set(o) { stop(); Object.assign(st, o); keepSeg.set(st.keep); classSeg.set(st.y); reset(); } };
 }
 
-// ------------------------------------------------------------------ tab 4: kernels in code
+// ------------------------------------------------------------------ tab 5: kernels in code
 // Every learned tensor of one layer, as model.py builds it: which module, its weight shape, where
 // the kernel sits relative to the output pixel, and the trained values (from the bundle).
 const KWIN = { r0: -4, r1: 3, c0: -4, c1: 4, cell: 15 };
@@ -1563,7 +2009,7 @@ function kernelsTab(root) {
         `pass, so ${k * k - L.conv.taps.length} of the ${k * k} taps are parameters that can never matter (the crossed cells, ` +
         "shown as 0 in the numbers). Mask A (layer 1) also hides the centre, so xᵢ cannot see itself; mask B (later layers) keeps " +
         "the centre, which there holds features of earlier pixels only. Each kernel reaches only ${k >> 1} column(s) to the right of xᵢ per row " +
-        "it climbs, so stacking them leaves the blind spot of tab 1.";
+        "it climbs, so stacking them leaves the blind spot of tabs 1 and 2.";
     }
     cards.replaceChildren(...list);
   }
@@ -1584,14 +2030,15 @@ function kernelsTab(root) {
 // ------------------------------------------------------------------ mount
 /**
  * Render the demo into `el`. source: urlSource(...) or the widget's traitlet source.
- * opts.tab: "blind" | "sample" | "inpaint" | "kernels". Returns {setTab, destroy, tabs}.
+ * opts.tab: "blind" | "spot" | "sample" | "inpaint" | "kernels". Returns {setTab, destroy, tabs}.
  */
 export async function mount(el, source, opts = {}) {
   el.replaceChildren();
   const root = h("div", { class: "pc-root" });
   el.append(root);
-  const tabDefs = [["blind", "1 · Masked convolution"], ["sample", "2 · Sampling"], ["inpaint", "3 · Inpainting"],
-                   ["kernels", "4 · Kernels in code"]];
+  // ids are stable URL keys (?tab=...); "blind" is tab 1 for links made before tab 2 existed
+  const tabDefs = [["blind", "1 · Masked convolution"], ["spot", "2 · Blind spot"], ["sample", "3 · Sampling"],
+                   ["inpaint", "4 · Inpainting"], ["kernels", "5 · Kernels in code"]];
   const panels = {};
   const tabBtns = tabDefs.map(([id, label]) => h("button", {
     type: "button", role: "tab", "aria-selected": "false", onclick: () => setTab(id),
@@ -1601,9 +2048,10 @@ export async function mount(el, source, opts = {}) {
   const body = h("div", { class: "pc-body" });
   root.append(bar, body, info);
 
-  const tabs = { blind: maskedConvTab(root), kernels: kernelsTab(root) };
+  const tabs = { blind: maskedConvTab(root), spot: blindSpotTab(root), kernels: kernelsTab(root) };
   panels.blind = tabs.blind.el;
   panels.kernels = tabs.kernels.el;
+  panels.spot = tabs.spot.el;
   const placeholder = (msg) => h("div", { class: "pc-placeholder pc-muted" }, msg);
   panels.sample = placeholder("Loading model…");
   panels.inpaint = placeholder("Loading model…");
@@ -1623,7 +2071,7 @@ export async function mount(el, source, opts = {}) {
   }
   setTab(opts.tab || "blind");
   const mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
-  const onScheme = () => { syncTheme(); tabs.blind.redraw(); tabs.kernels.redraw(); };
+  const onScheme = () => { syncTheme(); tabs.blind.redraw(); tabs.spot.redraw(); tabs.kernels.redraw(); };
   if (mq) mq.addEventListener("change", onScheme);
 
   try {
@@ -1657,7 +2105,7 @@ export async function mount(el, source, opts = {}) {
       " Runs in your browser.";
     setTab(current);
   } catch (err) {
-    info.textContent = "Could not load the model: " + err.message + ". Tab 1 still shows the architecture.";
+    info.textContent = "Could not load the model: " + err.message + ". Tabs 1, 2 and 5 still show the architecture.";
     info.classList.add("pc-bad");
   }
   return {

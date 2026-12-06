@@ -11,8 +11,10 @@
 4. with a MaskedPixelCNN run: its logits and sampling, as in 1 and 2, and the blind spot: flipping
    every pixel in the blind spot of a target pixel leaves that pixel's logit unchanged, in PyTorch
    and, bit for bit, in JS (tab 1 relies on that).
-5. kernels: the kernels tab 4 shows (kernelSlice) equal PyTorch's weight tensors exactly,
+5. kernels: the kernels tab 5 shows (kernelSlice) equal PyTorch's weight tensors exactly,
    W[o, ci] of every spatial conv for a few (o, ci), and weight * mask for the masked convs.
+6. hop paths: the per-pixel depths tab 2 draws (hopPaths) reproduce receptiveField() at every depth.
+   Run forward from one pixel (forwardReach), the same graph reaches xᵢ exactly when it should.
 """
 import argparse
 import json

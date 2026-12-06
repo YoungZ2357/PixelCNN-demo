@@ -2,7 +2,7 @@
 
 A class-conditional **Gated PixelCNN** (van den Oord et al., *Conditional Image Generation with
 PixelCNN Decoders*, NeurIPS 2016) trained on binarized MNIST. The demo runs the model in the
-browser. Tabs 1–3 cover one idea of the paper each, and tab 4 shows how the code builds the kernels:
+browser. It has five tabs:
 
 1. **Masked convolution.** One test digit goes through the original PixelCNN (one stack of masked
    convolutions) and through the Gated PixelCNN. The tab draws the input, the kernels at pixel xᵢ
@@ -12,13 +12,27 @@ browser. Tabs 1–3 cover one idea of the paper each, and tab 4 shows how the co
    never reaches a wedge of earlier pixels (the blind spot). *Flip every blind-spot pixel* changes
    them in the input: the output at xᵢ stays exactly the same while the outputs around it change.
    The field and kernels come from the architecture alone. The outputs come from both trained models.
-2. **Sampling.** Pick a class y and watch the image fill in, one network evaluation per pixel (784
+2. **Blind spot.** How the blind spot forms and how the Gated PixelCNN removes it, drawn as vector
+   grids with no model needed. Each earlier pixel shows the fewest layers through which it reaches xᵢ.
+   One layer moves information by one kernel tap, and in the PixelCNN a tap that moves right also
+   moves up. So the numbers stop at a 45° staircase and the wedge above-right of it never gets one.
+   In the Gated PixelCNN the vertical stack also moves sideways on its own row (it is shifted down
+   one row, so this never reaches xᵢ's future), and every earlier pixel gets a number. Hover a pixel
+   to draw one shortest path in both models at once. *Play* adds layers one at a time.
+   Below the grids, the hovered pixel is unrolled layer by layer, one small grid per layer, with
+   rows for PixelCNN, Gated v and Gated h. Colour marks where that pixel's information is after
+   each layer, grey marks the nodes that still feed xᵢ, and orange marks both. For a blind pixel
+   the PixelCNN's colour moves only down and right, reaches xᵢ's row to the right of xᵢ, and never
+   touches the grey in any layer. No single layer causes the blind spot: every layer has the same
+   hops. In Gated the two meet in every layer. The one hop that makes the difference, the vertical
+   stack reading its right neighbour on its own row, is the orange arrow in the glyph.
+3. **Sampling.** Pick a class y and watch the image fill in, one network evaluation per pixel (784
    in all). You can also adjust the temperature and sample one of every digit.
-3. **Inpainting.** Keep the top half of a test digit and the model completes the bottom half. Keep
+4. **Inpainting.** Keep the top half of a test digit and the model completes the bottom half. Keep
    the bottom half instead and the model fails, because it can only condition on the past. The
    −log p of the kept half shows the difference. Drag the dashed line (or focus an image and use
    the arrow keys) to choose how many rows the model is given.
-4. **Kernels in code.** For each layer, every learned tensor as `model.py` builds it: the module
+5. **Kernels in code.** For each layer, every learned tensor as `model.py` builds it: the module
    and its constructor call, the weight shape, the `F.pad` offsets, where the kernel sits relative
    to the output pixel, and the trained values. The Gated PixelCNN is split into its parts:
    vertical stack `v`, `shift_down` + `v2h`, horizontal stack `h`, `h_out` and the two class
@@ -84,8 +98,12 @@ This needs `node` on PATH and runs these checks:
 - **Original PixelCNN** (if `runs/masked` exists; pick another run with `--masked-run`): logits and
   sampling as above. It also flips every pixel in the blind spot of (12, 14). That pixel's logit
   must not move in PyTorch, and in JS it must not change by a single bit.
-- **Kernels:** the W[o, ci] slices shown in tab 4 equal PyTorch's weight tensors exactly
+- **Kernels:** the W[o, ci] slices shown in tab 5 equal PyTorch's weight tensors exactly
   (weight * mask for the masked convolutions).
+- **Hop paths:** the per-pixel layer counts drawn in tab 2 reproduce the receptive fields above at
+  every depth, and each drawn path runs from xᵢ to its pixel one layer per hop. Its unrolled view
+  runs the same graph forward from one pixel and backward from xᵢ, and both directions match the
+  receptive fields too.
 
 The PyTorch side of the sampling check runs 784 full forward passes per sample on the CPU, so
 the whole script takes a few minutes.
@@ -100,8 +118,8 @@ uv run python scripts/build_site.py
 uv run python -m http.server -d docs
 ```
 
-Then open http://localhost:8000. You can link straight to a tab with `?tab=blind`, `?tab=sample`,
-`?tab=inpaint` or `?tab=kernels`. The bundle is about 2 MB of float16 weights plus 30 test images. To publish,
+Then open http://localhost:8000. You can link straight to a tab with `?tab=blind` (tab 1), `?tab=spot`,
+`?tab=sample`, `?tab=inpaint` or `?tab=kernels`. The bundle is about 2 MB of float16 weights plus 30 test images. To publish,
 commit `docs/` and set **Settings → Pages → Source** to `main` / `/docs`.
 
 ## Notebook
@@ -138,9 +156,10 @@ sample takes about 1 s on a laptop.
 
 | Time | Tab | Do | Say |
 | --- | --- | --- | --- |
-| 0:00–1:10 | Masked convolution | *PixelCNN*, *Training*: point at the 7×7 mask A, drag layers 1 → 12, press *Flip every blind-spot pixel*. Switch to *Gated PixelCNN*. Then *Generation* for a few seconds. | Training feeds in the true digit: one pass, 784 conditionals. The masks keep xᵢ from seeing itself or later pixels. The red wedge comes earlier but never reaches xᵢ: flip all of it and xᵢ's output stays exactly the same. The vertical and horizontal stacks remove the blind spot. Generation needs 784 passes, one per pixel, each sample fed back in. |
-| 1:10–2:20 | Sampling | Sample a 7 at *slow*, then *All digits*, then *none*. Move the temperature. | Each pixel needs its own pass, 784 one after another. Training needs one pass, because the real image supplies every x<ᵢ at once. y enters every gate as a bias. |
-| 2:20–3:30 | Inpainting | Keep the top half and complete it two or three times. Then *keep bottom half*. | The model can only condition on the past. With the top missing, it generates the top blind and the halves do not fit. The −log p of the kept half jumps. |
+| 0:00–0:50 | Masked convolution | *PixelCNN*, *Training*: point at the 7×7 mask A, press *Flip every blind-spot pixel*. Then *Generation* for a few seconds. | Training feeds in the true digit: one pass, 784 conditionals. The masks keep xᵢ from seeing itself or later pixels. The red wedge comes earlier, yet flipping all of it leaves xᵢ's output exactly the same. Generation needs 784 passes, one per pixel, each sample fed back in. |
+| 0:50–1:30 | Blind spot | Press *Play 1 → 12*. Hover a red pixel two rows up, five columns right, and point at the unrolled rows below. | Each layer is one hop of the kernel, and in the PixelCNN a hop moves right only while it moves up, so the numbers stop at the staircase. Unrolled, that pixel's information drifts down and right and never meets what feeds xᵢ, in any layer. The Gated vertical stack also reads its right neighbour (the orange hop), shifted down one row so it stays in the past, and the same pixel arrives in five layers. |
+| 1:30–2:30 | Sampling | Sample a 7 at *slow*, then *All digits*, then *none*. Move the temperature. | Each pixel needs its own pass, 784 one after another. Training needs one pass, because the real image supplies every x<ᵢ at once. y enters every gate as a bias. |
+| 2:30–3:30 | Inpainting | Keep the top half and complete it two or three times. Then *keep bottom half*. | The model can only condition on the past. With the top missing, it generates the top blind and the halves do not fit. The −log p of the kept half jumps. |
 
 ## Layout
 

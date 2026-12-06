@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const dir = process.argv[2];
-const { Net, MaskedNet, logitsOf, sampler, receptiveField, kernelSlice } = await import(pathToFileURL(join(dir, "engine.mjs")).href);
+const { Net, MaskedNet, logitsOf, sampler, receptiveField, kernelSlice, hopPaths, forwardReach, backwardCone } = await import(pathToFileURL(join(dir, "engine.mjs")).href);
 const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
 const fx = JSON.parse(readFileSync(join(dir, "fixtures.json"), "utf8"));
 const load = (path) => { const b = readFileSync(join(dir, path)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); };
@@ -79,4 +79,43 @@ for (const f of fx.receptive) {
   if (diff) console.log(`  ${key} L=${f.layers} (${f.r},${f.c}): ${diff} cells differ`);
 }
 for (const [k, d] of Object.entries(byKind)) check(d === 0, `receptive fields, ${k}: ${d} cells differ from torch gradients`);
+
+// tab 2 draws hopPaths(): its per-pixel depth must reproduce receptiveField() at every depth, and
+// every path must run from the output, one layer per hop, to the pixel
+for (const kind of ["original", "gated"]) {
+  let diff = 0, badPaths = 0;
+  for (const [k, kf] of [[3, 3], [3, 7]]) for (const [r, c] of [[10, 8], [15, 15], [3, 0], [12, 3]]) {
+    const hp = hopPaths(kind, 8, 16, 16, r, c, k, kf);
+    for (let L = 1; L <= 8; L++) {
+      const rf = receptiveField(kind, L, 16, 16, r, c, k, kf);
+      for (let q = 0; q < 256; q++) diff += !!rf[q] !== (hp.depth[q] > 0 && hp.depth[q] <= L);
+    }
+    for (let q = 0; q < 256; q++) {
+      const p = hp.path[q];
+      if (p && (p.length !== hp.depth[q] + 1 || p[0].pos !== r * 16 + c || p.at(-1).pos !== q || p.at(-1).layer !== 0)) badPaths++;
+    }
+  }
+  check(diff === 0 && badPaths === 0, `hop paths, ${kind}: ${diff} cells differ from receptiveField(), ${badPaths} bad paths`);
+}
+
+// tab 2's unrolled view runs the graph forward from one pixel: x[q] reaches the output at (r, c)
+// after L layers exactly when q is in receptiveField(L) of (r, c)
+for (const kind of ["original", "gated"]) {
+  let diff = 0;
+  for (const [k, kf] of [[3, 3], [3, 7]]) {
+    const n = 12, L = 6, targets = [[10, 8], [11, 11], [3, 0]];
+    const rfs = targets.map(([r, c]) => Array.from({ length: L }, (_, l) => receptiveField(kind, l + 1, n, n, r, c, k, kf)));
+    for (let q = 0; q < n * n; q++) {
+      const fw = forwardReach(kind, L, n, n, q, k, kf);
+      targets.forEach(([r, c], ti) => { for (let l = 0; l < L; l++) diff += !!fw[l].h[r * n + c] !== !!rfs[ti][l][q]; });
+    }
+  }
+  let coneDiff = 0;
+  for (const [k, kf] of [[3, 3], [3, 7]]) for (const [r, c] of [[10, 8], [15, 15], [3, 0]]) for (let L = 1; L <= 7; L++) {
+    const cone = backwardCone(kind, L, 16, 16, r, c, k, kf)[0].x, rf = receptiveField(kind, L, 16, 16, r, c, k, kf);
+    for (let q = 0; q < 256; q++) coneDiff += !!cone[q] !== !!rf[q];
+  }
+  check(diff === 0 && coneDiff === 0,
+        `forward reach / backward cone, ${kind}: ${diff} and ${coneDiff} cells differ from receptiveField()`);
+}
 process.exit(failed ? 1 : 0);
