@@ -1,5 +1,5 @@
-// Gated PixelCNN demo: masked convolution, how the blind spot forms, class-conditional sampling,
-// inpainting and the kernels as the code builds them, in the browser.
+// Gated PixelCNN demo: masked convolution, how the blind spot forms, why the vertical stack does
+// not leak, class-conditional sampling, inpainting and the kernels as the code builds them.
 //
 // One file, no build step, used two ways:
 //   - notebook:    anywidget default export (data arrives through traitlets)
@@ -291,6 +291,56 @@ export function* sampler(net, { y, temperature = 1, rand = Math.random, x0 = nul
   }
 }
 
+/**
+ * Full forward pass of the Gated PixelCNN over a known image, layer by layer (not incremental), with
+ * shift_down switchable: shift = false is the ablation of tab 3, the trained weights with h reading
+ * the vertical stack at its own row instead of the row above. Only rows < `rows` are computed
+ * (row r never depends on later rows, with or without the shift). A generator: one yield per
+ * layer, returns the logits (NaN in rows not computed). gatedForward() runs it to the end.
+ */
+export function* gatedForwardSteps(net, x, y, { shift = true, rows = H } = {}) {
+  const C = net.C, C2 = 2 * C, n = rows * W, acc = new Float32Array(C2), g = new Float32Array(C), o2 = new Float32Array(C);
+  let vIn = x, hIn = x;
+  for (const L of net.layers) {
+    const cin = L.v.cin, vp = new Float32Array(n * C2), vOut = new Float32Array(n * C), hOut = new Float32Array(n * C);
+    const ve = L.vEmb.w, he = L.hEmb.w, eo = y * C2;
+    for (let pos = 0; pos < n; pos++) {
+      const r = (pos / W) | 0, c = pos % W;
+      for (let o = 0; o < C2; o++) acc[o] = L.v.b[o] + ve[eo + o];
+      L.v.taps.forEach(([di, dj], t) => {
+        const rr = r + di, cc = c + dj;
+        if (rr >= 0 && cc >= 0 && cc < W) matvecAdd(acc, vIn, (rr * W + cc) * cin, cin, C2, L.v.w, t * cin * C2);
+      });
+      vp.set(acc, pos * C2);
+      for (let o = 0; o < C; o++) vOut[pos * C + o] = Math.tanh(acc[o]) * sigmoid(acc[C + o]);
+    }
+    for (let pos = 0; pos < n; pos++) {
+      const r = (pos / W) | 0, c = pos % W, src = shift ? r - 1 : r;
+      for (let o = 0; o < C2; o++) acc[o] = L.h.b[o] + he[eo + o] + L.v2h.b[o];
+      L.h.taps.forEach(([, dj], t) => {
+        const cc = c + dj;
+        if (cc >= 0) matvecAdd(acc, hIn, (r * W + cc) * cin, cin, C2, L.h.w, t * cin * C2);
+      });
+      if (src >= 0) matvecAdd(acc, vp, (src * W + c) * C2, C2, C2, L.v2h.w, 0);
+      for (let o = 0; o < C; o++) g[o] = Math.tanh(acc[o]) * sigmoid(acc[C + o]);
+      for (let o = 0; o < C; o++) o2[o] = L.hOut.b[o];
+      matvecAdd(o2, g, 0, C, C, L.hOut.w, 0);
+      for (let o = 0; o < C; o++) hOut[pos * C + o] = L.first ? o2[o] : o2[o] + hIn[pos * C + o];
+    }
+    vIn = vOut;
+    hIn = hOut;
+    yield;
+  }
+  const out = new Float32Array(N).fill(NaN);
+  for (let pos = 0; pos < n; pos++) out[pos] = headLogit(net, hIn, pos);
+  return out;
+}
+
+export function gatedForward(net, x, y, opts) {
+  const it = gatedForwardSteps(net, x, y, opts);
+  for (;;) { const s = it.next(); if (s.done) return s.value; }
+}
+
 /** Logits of every pixel of a given image x (784 values in {0, 1}). */
 export function logitsOf(net, x, y) {
   const out = new Float32Array(N), known = new Uint8Array(N).fill(1);
@@ -339,7 +389,50 @@ export function receptiveField(kind, layers, h, w, r0, c0, k = 3, kFirst = k) {
   return kind === "original" ? hs : or(hs, vs);
 }
 
-/** The inputs one node reads in layer l: [di, dj, stream below] (see hopPaths). */
+/**
+ * One layer's footprint: the cells of the layer below that the output at (0, 0) reads, as
+ * [di, dj, stream] with stream "v" for the Gated vertical stack (after shift_down) and "h" for
+ * the horizontal stack or the PixelCNN's one stack. Both architectures read the rows above
+ * three wide and the same row to the left (and xᵢ's own position from layer 2 on); the Gated
+ * footprint is one row taller because shift_down moves the vertical kernel down a row.
+ */
+export function layerFootprint(kind, first, k = 3) {
+  const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i), r = k >> 1, out = [];
+  if (kind === "original") {
+    for (const di of range(-r, -1)) for (const dj of range(-r, r)) out.push([di, dj, "h"]);
+  } else {
+    for (const di of range(-r - 1, -1)) for (const dj of range(-r, r)) out.push([di, dj, "v"]);
+  }
+  for (const dj of range(-r, first ? -1 : 0)) out.push([0, dj, "h"]);
+  return out;
+}
+
+/**
+ * The receptive field one would predict from the footprint alone: apply layerFootprint() once
+ * per layer, as if the network had a single feature map (a Minkowski sum). For the PixelCNN this
+ * is exactly receptiveField(); for the Gated PixelCNN it is not, because the vertical stack also
+ * reads its own row to both sides, a hop that never shows in the footprint (tab 2).
+ */
+export function composeFootprints(kind, layers, h, w, r0, c0, k = 3, kFirst = k) {
+  let cur = new Uint8Array(h * w);
+  cur[r0 * w + c0] = 1;
+  for (let l = layers; l >= 1; l--) {
+    const taps = layerFootprint(kind, l === 1, l === 1 ? kFirst : k), out = new Uint8Array(h * w);
+    for (let q = 0; q < h * w; q++) {
+      if (!cur[q]) continue;
+      const r = (q / w) | 0, c = q % w;
+      for (const [di, dj] of taps) {
+        const rr = r + di, cc = c + dj;
+        if (rr >= 0 && rr < h && cc >= 0 && cc < w) out[rr * w + cc] = 1;
+      }
+    }
+    cur = out;
+  }
+  return cur;
+}
+
+/** The inputs one node reads in layer l: [di, dj, stream below] (see hopPaths). kind
+ *  "gated-noshift" is the Gated PixelCNN without shift_down (tab 3): h reads v at its own row. */
 function hopMoves(kind, l, s, k, kFirst) {
   const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
   const kk = l === 1 ? kFirst : k, r = kk >> 1, out = [], below = l === 1 ? "x" : null;
@@ -349,7 +442,8 @@ function hopMoves(kind, l, s, k, kFirst) {
     for (const dj of hTaps) out.push([0, dj, below || "h"]);
   } else if (s === "h") {
     for (const dj of hTaps) out.push([0, dj, below || "h"]);
-    for (const di of range(-r, 0)) for (const dj of range(-r, r)) out.push([di - 1, dj, below || "v"]);
+    const sh = kind === "gated-noshift" ? 0 : 1;
+    for (const di of range(-r, 0)) for (const dj of range(-r, r)) out.push([di - sh, dj, below || "v"]);
   } else {
     for (const di of range(-r, 0)) for (const dj of range(-r, r)) out.push([di, dj, below || "v"]);
   }
@@ -389,10 +483,10 @@ export function forwardReach(kind, layers, h, w, q, k = 3, kFirst = k) {
  * layer's output it depends on. Returns out[l], l = 0..layers: {h, v, x} Uint8Arrays (out[0].x is
  * receptiveField(kind, layers, ...); v stays empty for "original").
  */
-export function backwardCone(kind, layers, h, w, r0, c0, k = 3, kFirst = k) {
+export function backwardCone(kind, layers, h, w, r0, c0, k = 3, kFirst = k, start = "h") {
   const n = h * w, out = new Array(layers + 1), blank = () => ({ h: new Uint8Array(n), v: new Uint8Array(n), x: new Uint8Array(n) });
   let cur = blank();
-  cur.h[r0 * w + c0] = 1;
+  cur[start][r0 * w + c0] = 1;   // start "v": the vertical stack's pre-gate features vp at (r0, c0)
   out[layers] = cur;
   for (let l = layers; l >= 1; l--) {
     const next = blank();
@@ -1177,7 +1271,7 @@ BS.t = BS.r0 * BS.cols + BS.c0;
 const BS_SAT = 2 * (BS.rows + BS.cols);           // enough layers to reach everything reachable
 
 function blindSpotTab(root) {
-  const st = { layers: 3, hover: (BS.r0 - 2) * BS.cols + BS.c0 + 5, pinned: false, playing: false };
+  const st = { layers: 3, hover: (BS.r0 - 2) * BS.cols + BS.c0 + 5, pinned: false, playing: false, view: "hops" };
   let timer = 0;
   const kinds = [
     { kind: "original", name: "PixelCNN", sub: "one stack of masked 3×3 convolutions" },
@@ -1448,20 +1542,179 @@ function blindSpotTab(root) {
       h("p", { class: "pc-small" }, h("b", {}, "Gated PixelCNN: "), `${where} ${gated}`));
   }
 
+  // ---------------------------------------------------------------- footprint vs reach
+  // Left: one layer's footprint composed L times, as if there were one feature map
+  // (composeFootprints). Right: the real receptive field (receptiveField). Identical for the
+  // PixelCNN; for the Gated PixelCNN the composition predicts the same wedge the network fills.
+  const FP = { cs: 12, box: 13, top: 40, x0: 12, gx: [126, 330] };
+  const fpView = h("div", { class: "pc-bs-fp" });
+  const fpCache = new Map();
+  const fpSets = (kind, L) => {
+    const key = `${kind}:${L}`;
+    if (!fpCache.has(key)) {
+      fpCache.set(key, { comp: composeFootprints(kind, L, BS.rows, BS.cols, BS.r0, BS.c0, 3, 3),
+                         real: receptiveField(kind, L, BS.rows, BS.cols, BS.r0, BS.c0, 3, 3) });
+    }
+    return fpCache.get(key);
+  };
+  function fpPanel(K) {
+    const id = `pc-bs${++uid}`, cs = FP.cs, gw = BS.cols * cs, gh = BS.rows * cs, Wd = FP.gx[1] + gw + FP.x0;
+    const svg = sv("svg", { class: "pc-bs pc-bs-fpsvg", viewBox: `0 0 ${Wd} ${FP.top + gh + 72}`, role: "img",
+                            "aria-label": `${K.name}: one layer's footprint composed, against the real receptive field` });
+    const marker = (name, cls) => sv("marker", { id: `${id}-${name}`, viewBox: "0 0 10 10", refX: "8", refY: "5",
+      markerWidth: "5", markerHeight: "5", orient: "auto-start-reverse" }, sv("path", { d: "M0,0 L10,5 L0,10 z", class: cls }));
+    svg.append(sv("defs", {},
+      sv("pattern", { id: `${id}-hatch`, width: "5", height: "5", patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" },
+        sv("rect", { width: "5", height: "5", class: "pc-mc-blindbg" }),
+        sv("line", { x1: "0", y1: "0", x2: "0", y2: "5", class: "pc-mc-hatchline" })),
+      marker("v", "pc-bs-head-v"), marker("h", "pc-bs-head-h"), marker("k", "pc-bs-head-k")));
+    svg.append(sv("text", { x: FP.x0, y: 12, class: "pc-mc-title" }, `${K.name} · ${K.sub}`));
+
+    // one layer's footprint, rows −2..0 so both models line up
+    const b = FP.box, bx = FP.x0, by = FP.top;
+    svg.append(sv("text", { x: bx, y: by - 8, class: "pc-mc-note" }, "one layer reads"));
+    const fpt = layerFootprint(K.kind, false, 3);
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+      const di = i - 2, dj = j - 1, tap = fpt.find(([a, c]) => a === di && c === dj);
+      svg.append(sv("rect", { x: bx + j * b, y: by + i * b, width: b, height: b,
+        class: tap ? `pc-bs-cell pc-bs-info-${tap[2] === "v" ? "v" : K.kind === "original" ? "v" : "h"}` : "pc-bs-cell" }));
+    }
+    svg.append(sv("rect", { x: bx + b, y: by + 2 * b, width: b, height: b, class: "pc-mc-lcursor" }));
+    const note = (yy, t) => svg.append(sv("text", { x: bx, y: yy, class: "pc-mc-note" }, t));
+    if (K.kind === "original") {
+      note(by + 3 * b + 13, "3 above, 1 left,");
+      note(by + 3 * b + 24, "and itself (mask B)");
+    } else {
+      note(by + 3 * b + 13, "6 above (v, shifted),");
+      note(by + 3 * b + 24, "1 left and itself (h)");
+      note(by + 3 * b + 35, "taller, not wider");
+    }
+
+    const titles = [svg.appendChild(sv("text", { x: FP.gx[0], y: FP.top - 8, class: "pc-mc-note" })),
+                    svg.appendChild(sv("text", { x: FP.gx[1], y: FP.top - 8, class: "pc-mc-note" }))];
+    const grids = FP.gx.map((gx) => {
+      const g = svg.appendChild(sv("g", { transform: `translate(${gx},${FP.top})` }));
+      const rects = [];
+      for (let q = 0; q < BS.rows * BS.cols; q++) {
+        rects.push(g.appendChild(sv("rect", { x: (q % BS.cols) * cs, y: ((q / BS.cols) | 0) * cs, width: cs, height: cs })));
+      }
+      g.append(sv("rect", { x: 0, y: 0, width: gw, height: gh, class: "pc-mc-frame" }));
+      g.append(sv("rect", { x: BS.c0 * cs, y: BS.r0 * cs, width: cs, height: cs, class: "pc-mc-lcursor" }));
+      const hover = g.appendChild(sv("rect", { width: cs, height: cs, class: "pc-bs-hover" }));
+      return { rects, hover };
+    });
+    svg.append(glyph(K, id, FP.top + gh + 18));
+
+    const stats = h("div", { class: "pc-small pc-bs-stats" }), readout = h("div", { class: "pc-small pc-bs-read" });
+    const cellAt = (e) => {
+      const r_ = svg.getBoundingClientRect(), sc = r_.width / Wd;
+      const ux = (e.clientX - r_.left) / sc, uy = (e.clientY - r_.top) / sc - FP.top;
+      for (const gx of FP.gx) {
+        const c = Math.floor((ux - gx) / cs), r = Math.floor(uy / cs);
+        if (r >= 0 && r < BS.rows && c >= 0 && c < BS.cols) return r * BS.cols + c;
+      }
+      return null;
+    };
+    svg.addEventListener("pointermove", (e) => {
+      if (st.pinned) return;
+      const q = cellAt(e);
+      if (q != null && q !== st.hover) { st.hover = q; draw(); }
+    });
+    svg.addEventListener("click", (e) => {
+      const q = cellAt(e);
+      if (q == null) return;
+      st.hover = q;
+      st.pinned = !st.pinned;
+      draw();
+    });
+    const el = h("div", { class: "pc-bs-fprow" }, svg, stats, readout);
+
+    function update() {
+      const L = st.layers, { comp, real } = fpSets(K.kind, L);
+      titles[0].textContent = `the footprint composed ${L}×`;
+      titles[1].textContent = `the real receptive field, ${L} layer${L > 1 ? "s" : ""}`;
+      const n = { comp: 0, real: 0, onlyReal: 0, onlyComp: 0 };
+      for (let q = 0; q < BS.t; q++) {
+        n.comp += comp[q]; n.real += real[q];
+        if (real[q] && !comp[q]) n.onlyReal++;
+        if (comp[q] && !real[q]) n.onlyComp++;
+      }
+      [comp, real].forEach((set, gi) => {
+        const other = gi ? comp : real, R = grids[gi].rects;
+        for (let q = 0; q < R.length; q++) {
+          let cls = "pc-bs-cell", fill = "";
+          if (q > BS.t) cls += " pc-bs-future";
+          else if (q < BS.t) {
+            if (set[q] && !other[q]) cls += gi ? " pc-bs-meet" : " pc-bs-cone";
+            else if (set[q]) cls += " pc-bs-rf";
+            else {
+              // hatched: beyond the 45° staircase, where this set never gets at any depth
+              const [di, dj] = at(q);
+              if (dj > -di && !(K.kind === "gated" && gi === 1)) fill = `url(#${id}-hatch)`;
+            }
+          }
+          R[q].setAttribute("class", cls);
+          R[q].style.fill = fill;
+        }
+        grids[gi].hover.setAttribute("x", (st.hover % BS.cols) * cs);
+        grids[gi].hover.setAttribute("y", ((st.hover / BS.cols) | 0) * cs);
+      });
+      if (K.kind === "original") {
+        stats.replaceChildren(h("span", { class: "pc-good" }, "Identical, cell for cell"),
+          `: ${n.real} earlier pixels each. One feature map, the same hops every layer, so the field is the footprint composed.`);
+      } else {
+        stats.replaceChildren(
+          `Composed: ${n.comp} earlier pixels; real: ${n.real}. `,
+          h("span", { class: n.onlyReal ? "pc-accent-fg" : "" }, h("b", {}, String(n.onlyReal)), " only the real network reaches (orange)"),
+          ...(n.onlyComp ? [", ", h("b", {}, String(n.onlyComp)), " only the composition reaches (grey)"] : []), ".");
+      }
+      const q = st.hover, [di, dj] = at(q), where = `(${off(di, "r")}, ${off(dj, "c")})`;
+      let text;
+      if (q >= BS.t) text = q === BS.t ? "xᵢ itself." : `${where} comes after xᵢ.`;
+      else {
+        const yes = (b_) => (b_ ? "reached" : "not reached");
+        text = `${where}: composed footprint ${yes(comp[q])}, real network ${yes(real[q])}`;
+        if (K.kind === "gated" && real[q] && !comp[q]) {
+          text += ". The real path uses the vertical stack's sideways hop (orange arrow below), which the footprint cannot show: " +
+            "v reaches h only through shift_down, so from outside every v hop looks like a hop up.";
+        } else if (K.kind === "gated" && comp[q] && !real[q]) {
+          text += ". Composing applies the shift in every layer; a real path crosses from v to h, and so takes the shift, only once.";
+        } else text += ".";
+      }
+      readout.textContent = text;
+    }
+    return { el, update };
+  }
+  const fpPanels = kinds.map(fpPanel);
+  const fpCaption = h("p", { class: "pc-small pc-explain" },
+    "Per layer, the two models read almost the same cells: the rows above, three wide, and the same row to the left. " +
+    "The Gated footprint is one row taller, not wider, so it still cannot move right without moving up. Composing it " +
+    "layer after layer, as if the network had one feature map, predicts the same 45° wedge as the PixelCNN (left, hatched). " +
+    "For the PixelCNN that prediction is exact: it has one map and every layer applies the same hops. The Gated PixelCNN " +
+    "has two maps. Inside the vertical stack a hop may go sideways on its own row; that hop is hidden from the footprint, " +
+    "because v enters h only after shift_down. Information can therefore travel right along the rows above xᵢ for many " +
+    "layers and drop into h at the end. That is what fills the wedge (orange). The size of the kernel was never the " +
+    "problem: which hops can be chained was.");
+  fpView.append(...fpPanels.map((p) => p.el), fpCaption);
+
   const panels = kinds.map(panel);
   function draw() {
     layerVal.textContent = `${st.layers}`;
     slider.value = String(st.layers);
-    panels.forEach((p) => p.update());
-    drawUnrolled();
+    viewSeg.set(st.view);
+    hopView.style.display = st.view === "hops" ? "" : "none";
+    fpView.style.display = st.view === "footprint" ? "" : "none";
+    if (st.view === "hops") { panels.forEach((p) => p.update()); drawUnrolled(); }
+    else fpPanels.forEach((p) => p.update());
     caption.textContent =
       "Numbers: the fewest layers through which a pixel reaches xᵢ; each layer moves information by one kernel tap. " +
       "In the PixelCNN every tap points up or left, and a tap that moves right also moves up, so the numbers spread along " +
       "a 45° staircase and the hatched pixels above-right of it are never reached, at any depth. The Gated PixelCNN gives " +
       "the vertical stack a kernel that covers its own row to both sides; that would see the future if it fed xᵢ directly, so " +
       "it is shifted down one row first. With sideways hops allowed above xᵢ, every earlier pixel gets a number. " +
+      "Why that sideways hop does not let xᵢ see its own future: tab 3. " +
       "Hover a pixel to see one shortest path in both models (click to pin). 3×3 kernels throughout for clarity; the trained " +
-      "models' 7×7 first layer (tab 5) reaches further per layer but leaves the same wedge.";
+      "models' 7×7 first layer (tab 6) reaches further per layer but leaves the same wedge.";
   }
   function stop() { st.playing = false; clearTimeout(timer); playBtn.textContent = "Play 1 → 12"; }
   function play() {
@@ -1478,17 +1731,234 @@ function blindSpotTab(root) {
     tick();
   }
 
+  const viewSeg = seg([["hops", "Hop counts"], ["footprint", "Footprint vs reach"]], st.view, (v) => { st.view = v; draw(); });
+  const hopView = h("div", {}, h("div", { class: "pc-bs-panels" }, ...panels.map((p) => p.el)), unroll, caption);
   const el = h("div", {},
     h("div", { class: "pc-row pc-bs-controls" },
+      h("div", {}, h("div", { class: "pc-label" }, "view"), viewSeg.el),
       h("div", { class: "pc-bs-slider" }, h("div", { class: "pc-label" }, "layers ", layerVal), slider), playBtn),
-    h("div", { class: "pc-bs-panels" }, ...panels.map((p) => p.el)),
-    unroll,
-    caption);
+    hopView, fpView);
   draw();
   return { el, redraw: draw, stop };
 }
 
-// ------------------------------------------------------------------ tab 3: sampling
+// ------------------------------------------------------------------ tab 3: why the vertical stack does not leak
+// The vertical stack sees its own row on both sides, so its features at row r depend on xᵢ and
+// later pixels. The horizontal stack reads it only after shift_down, from row r − 1. Three
+// grids (backwardCone, real kernel sizes) show what each part depends on. The trained weights,
+// run with and without the shift (gatedForward), show what the shift prevents.
+const NL = { cell: 8, gap: 30, top: 18 };
+NL.g = W * NL.cell;
+
+function noLeakTab(root) {
+  const st = { idx: 0, target: 12 * W + 14, pinned: false, shift: true, flip: "self" };
+  let net = null, examples = null, job = null, timer = 0, results = null;
+  const cfg = () => (net ? net.config : DEFAULT_CFG);
+  const image = () => (examples ? Float32Array.from(examples.images.subarray(st.idx * N, (st.idx + 1) * N)) : new Float32Array(N));
+  const label = () => (examples ? examples.labels[st.idx] : 0);
+
+  // ---------------------------------------------------------------- three grids
+  const titles = ["v at (r−1, c): what h reads, with the shift", "v at (r, c): what h would read without it", ""];
+  const svg = sv("svg", { class: "pc-nl", viewBox: `0 0 ${3 * NL.g + 2 * NL.gap} ${NL.top + NL.g + 4}`, role: "img",
+                          "aria-label": "what the vertical stack and xᵢ depend on, with and without shift_down" });
+  const grids = [0, 1, 2].map((gi) => {
+    const x0 = gi * (NL.g + NL.gap);
+    const title = svg.appendChild(sv("text", { x: x0, y: NL.top - 6, class: "pc-mc-title" }, titles[gi]));
+    const g = svg.appendChild(sv("g", { transform: `translate(${x0},${NL.top})` }));
+    const px = [], ov = [];
+    for (let q = 0; q < N; q++) px.push(g.appendChild(sv("rect", { x: (q % W) * NL.cell, y: ((q / W) | 0) * NL.cell, width: NL.cell, height: NL.cell })));
+    for (let q = 0; q < N; q++) ov.push(g.appendChild(sv("rect", { x: (q % W) * NL.cell, y: ((q / W) | 0) * NL.cell, width: NL.cell, height: NL.cell })));
+    g.append(sv("rect", { x: 0, y: 0, width: NL.g, height: NL.g, class: "pc-mc-frame" }));
+    const vnode = g.appendChild(sv("rect", { width: NL.cell, height: NL.cell, class: "pc-nl-vnode" }));
+    const cursor = g.appendChild(sv("rect", { width: NL.cell, height: NL.cell, class: "pc-mc-cursor" }));
+    return { x0, title, px, ov, vnode, cursor };
+  });
+  const captions = [0, 1, 2].map(() => h("div", { class: "pc-small" }));
+
+  // ---------------------------------------------------------------- controls
+  const shiftSeg = seg([[true, "shift_down on (as in the paper)"], [false, "shift_down off (what if?)"]], st.shift,
+                       (v) => { st.shift = v; draw(); });
+  const flipSeg = seg([["self", "xᵢ itself"], ["future", "xᵢ and every pixel after it"]], st.flip,
+                      (v) => { st.flip = v; schedule(0); });
+  const digitRow = h("div", { class: "pc-row pc-mc-digits" });
+  const table = h("table", { class: "pc-table pc-nl-table" });
+  const status = h("div", { class: "pc-muted pc-small" });
+  const hint = h("div", { class: "pc-muted pc-small" }, "Hover a grid to move xᵢ; click to pin it.");
+  const caption = h("p", { class: "pc-small pc-explain" });
+
+  // ---------------------------------------------------------------- the experiment
+  function flipped() {
+    const x = image(), t = st.target;
+    if (st.flip === "self") x[t] = 1 - x[t];
+    else for (let q = t; q < N; q++) x[q] = 1 - x[q];
+    return x;
+  }
+  function schedule(delay = 350) {
+    clearTimeout(timer);
+    if (job) job.stop();
+    job = null;
+    results = null;
+    drawTable();
+    if (!net || !examples) return;
+    timer = setTimeout(run, delay);
+  }
+  function run() {
+    const t = st.target, r = (t / W) | 0, y = label(), rows = r + 1;
+    const passes = [["on", "base", image(), true], ["on", "flip", flipped(), true],
+                    ["off", "base", image(), false], ["off", "flip", flipped(), false]];
+    const res = { on: {}, off: {} };
+    let k = 0, stopped = false, it = null;
+    job = { stop() { stopped = true; } };
+    const slice = () => {
+      if (stopped) return;
+      const t0 = performance.now();
+      while (performance.now() - t0 < 30) {
+        if (!it) it = gatedForwardSteps(net, passes[k][2], y, { shift: passes[k][3], rows });
+        const s = it.next();
+        if (!s.done) continue;
+        res[passes[k][0]][passes[k][1]] = s.value[t];
+        it = null;
+        if (++k === passes.length) { job = null; results = res; drawTable(); return; }
+        status.textContent = `forward pass ${k + 1} of 4…`;
+      }
+      setTimeout(slice, 0);
+    };
+    status.textContent = "forward pass 1 of 4…";
+    setTimeout(slice, 0);
+  }
+  function drawTable() {
+    const p = (z) => (z == null ? "…" : sigmoid(z).toFixed(3));
+    const what = st.flip === "self" ? "after flipping xᵢ" : "after flipping xᵢ and all later pixels";
+    const row = (key, name) => {
+      const R = results ? results[key] : {}, d = results ? sigmoid(R.flip) - sigmoid(R.base) : null;
+      return h("tr", { class: (key === "on") === st.shift ? "pc-on" : "" },
+        h("td", {}, name), h("td", {}, p(R.base)), h("td", {}, p(R.flip)),
+        h("td", { class: d == null ? "" : d === 0 ? "pc-good" : "pc-bad" }, d == null ? "…" : d === 0 ? "0 exactly" : (d > 0 ? "+" : "") + d.toFixed(3)));
+    };
+    table.replaceChildren(
+      h("tr", {}, h("th", {}, "same trained weights"), h("th", {}, "p(xᵢ = 1), true digit"), h("th", {}, what), h("th", {}, "Δp")),
+      row("on", "with shift_down"), row("off", "without shift_down"));
+    if (!net) status.textContent = "Loading the model…";
+    else if (results) {
+      const leak = results.off.flip !== results.off.base;
+      status.textContent = leak
+        ? "Without the shift the output at xᵢ moves when only xᵢ or later pixels change: it can see the pixel it is supposed to predict."
+        : "No change either way for this pixel.";
+    }
+  }
+
+  // ---------------------------------------------------------------- drawing
+  function draw() {
+    const c = cfg(), t = st.target, r = (t / W) | 0, col = t % W, x = image();
+    shiftSeg.set(st.shift);
+    const cones = [
+      r > 0 ? backwardCone("gated", c.layers, H, W, r - 1, col, c.k, c.k_first, "v")[0].x : new Uint8Array(N),
+      backwardCone("gated", c.layers, H, W, r, col, c.k, c.k_first, "v")[0].x,
+      backwardCone(st.shift ? "gated" : "gated-noshift", c.layers, H, W, r, col, c.k, c.k_first)[0].x,
+    ];
+    grids[2].title.textContent = `xᵢ's receptive field, shift_down ${st.shift ? "on" : "off"}`;
+    const counts = cones.map(() => ({ past: 0, leak: 0 }));
+    grids.forEach((G, gi) => {
+      for (let q = 0; q < N; q++) {
+        G.px[q].style.fill = examples ? (x[q] ? PX_ON : PX_OFF) : PX_UNKNOWN;
+        const dep = cones[gi][q];
+        let cls = "pc-mc-none";
+        if (dep && q < t) { cls = "pc-mc-rf"; counts[gi].past++; }
+        else if (dep) { cls = "pc-nl-leak"; counts[gi].leak++; }
+        else if (q >= t) cls = "pc-mc-future";
+        G.ov[q].setAttribute("class", cls);
+      }
+      G.cursor.setAttribute("x", col * NL.cell);
+      G.cursor.setAttribute("y", r * NL.cell);
+      const vr = gi === 0 ? r - 1 : r;
+      G.vnode.style.display = gi < 2 && vr >= 0 ? "" : "none";
+      G.vnode.setAttribute("x", col * NL.cell);
+      G.vnode.setAttribute("y", vr * NL.cell);
+    });
+    const line = (n, extra) => [h("b", {}, String(n.past)), " pixels before xᵢ", ...extra(n)];
+    captions[0].replaceChildren(...(r > 0
+      ? line(counts[0], (n) => [", ", h("span", { class: n.leak ? "pc-bad" : "pc-good" }, h("b", {}, String(n.leak))), " from xᵢ on: all in the past."])
+      : [h("span", { class: "pc-muted" }, "xᵢ is in row 0: there is no row above, so h gets only zeros (plus bias) from the vertical stack.")]));
+    captions[1].replaceChildren(...line(counts[1], (n) => [", and ", h("span", { class: "pc-bad" }, h("b", {}, String(n.leak))),
+      " from xᵢ on (red): its own row reaches to the right, and xᵢ itself."]));
+    captions[2].replaceChildren(...line(counts[2], (n) => [", ", h("span", { class: n.leak ? "pc-bad" : "pc-good" }, h("b", {}, String(n.leak))),
+      n.leak ? " from xᵢ on: it sees itself and the rest of its row. A leak." : " from xᵢ on: no leak."]));
+    caption.textContent =
+      `The vertical stack's kernel covers rows r−${c.k_first >> 1}..r in layer 1 and r−${c.k >> 1}..r after it, on both sides, and ` +
+      "it reads only the vertical stack below it, never the horizontal one. So its feature at (r, c) (middle, dashed) depends on " +
+      "xᵢ and the pixels right of it. That is harmless because the horizontal stack never reads it at row r: shift_down hands it " +
+      "the feature from (r−1, c) (left), which depends on rows above only. Information from row r reaches the vertical stack, " +
+      "but leaves it only into rows below. Turn the shift off and xᵢ's field takes in xᵢ itself and the rest of its row " +
+      "(right). The table runs the trained weights both ways: without the shift, the output at xᵢ changes when only xᵢ or " +
+      "later pixels change, so training would learn to copy xᵢ and sampling could not start a row, because v at row r needs " +
+      "pixels not drawn yet. With it the change is exactly 0. The browser engine relies on this too: Net.finishRow computes " +
+      "the vertical stack of a row once the whole row is known, and only later rows use it.";
+    drawTable();
+  }
+
+  // ---------------------------------------------------------------- interaction
+  const cellAt = (e) => {
+    const b = svg.getBoundingClientRect(), sc = b.width / (3 * NL.g + 2 * NL.gap);
+    const ux = (e.clientX - b.left) / sc, uy = (e.clientY - b.top) / sc - NL.top;
+    for (const G of grids) {
+      const c = Math.floor((ux - G.x0) / NL.cell), r = Math.floor(uy / NL.cell);
+      if (r >= 0 && r < H && c >= 0 && c < W) return r * W + c;
+    }
+    return null;
+  };
+  svg.addEventListener("pointermove", (e) => {
+    if (st.pinned) return;
+    const q = cellAt(e);
+    if (q != null && q !== st.target) { st.target = q; draw(); schedule(); }
+  });
+  svg.addEventListener("click", (e) => {
+    const q = cellAt(e);
+    if (q == null) return;
+    const moved = q !== st.target;
+    st.target = q;
+    st.pinned = !st.pinned || moved;
+    hint.textContent = st.pinned ? "xᵢ pinned: click it again to follow the mouse." : "Hover a grid to move xᵢ; click to pin it.";
+    draw();
+    if (moved) schedule(0);
+  });
+
+  function buildDigits() {
+    digitRow.replaceChildren();
+    if (!examples) return;
+    const per = examples.n / 10;
+    for (let d = 0; d < 10; d++) {
+      const i = d * per, cv = h("canvas", { class: "pc-thumb-img", width: W, height: H });
+      const ctx = cv.getContext("2d"), img = ctx.createImageData(W, H);
+      for (let p = 0; p < N; p++) {
+        const v = examples.images[i * N + p] ? 255 : 0;
+        img.data[4 * p] = img.data[4 * p + 1] = img.data[4 * p + 2] = v;
+        img.data[4 * p + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      digitRow.append(h("button", { type: "button", class: "pc-mc-digit" + (i === st.idx ? " pc-on" : ""), title: `test digit ${d}`,
+        "aria-pressed": String(i === st.idx), onclick: () => { st.idx = i; buildDigits(); draw(); schedule(0); } }, cv));
+    }
+  }
+
+  const el = h("div", {},
+    h("div", { class: "pc-row pc-mc-controls" },
+      h("div", {}, h("div", { class: "pc-label" }, "right grid"), shiftSeg.el),
+      h("div", {}, h("div", { class: "pc-label" }, "test digit"), digitRow)),
+    svg,
+    h("div", { class: "pc-nl-caps" }, ...captions),
+    hint,
+    h("div", { class: "pc-label pc-gap" }, "Real model: flip ", flipSeg.el),
+    table, status, caption);
+  draw();
+  return {
+    el,
+    redraw() { draw(); if (!results && !job) schedule(0); },   // setTab stops the job when leaving; restart it on return
+    stop() { clearTimeout(timer); if (job) job.stop(); job = null; },
+    attach(n, ex) { net = n; examples = ex; if (ex) st.idx = 7 * (ex.n / 10); buildDigits(); draw(); schedule(0); },
+  };
+}
+
+// ------------------------------------------------------------------ tab 4: sampling
 function samplingTab(root, net) {
   const st = { y: 7, temperature: 1, speed: "normal", job: null };
   const canvas = imageCanvas();
@@ -1577,7 +2047,7 @@ function samplingTab(root, net) {
   return { el: wrap, stop, start, setClass(y) { st.y = y; classSeg.set(y); } };
 }
 
-// ------------------------------------------------------------------ tab 4: inpainting
+// ------------------------------------------------------------------ tab 5: inpainting
 function inpaintingTab(root, net, examples) {
   // split: row of the dashed line; rows above it are "top", rows from it on are "bottom"
   const st = { idx: 0, keep: "top", split: H / 2, y: examples.labels[0], speed: "normal", job: null };
@@ -1754,7 +2224,7 @@ function inpaintingTab(root, net, examples) {
   return { el, stop, start, set(o) { stop(); Object.assign(st, o); keepSeg.set(st.keep); classSeg.set(st.y); reset(); } };
 }
 
-// ------------------------------------------------------------------ tab 5: kernels in code
+// ------------------------------------------------------------------ tab 6: kernels in code
 // Every learned tensor of one layer, as model.py builds it: which module, its weight shape, where
 // the kernel sits relative to the output pixel, and the trained values (from the bundle).
 const KWIN = { r0: -4, r1: 3, c0: -4, c1: 4, cell: 15 };
@@ -1980,7 +2450,7 @@ function kernelsTab(root) {
         L.v2h.cout, L.v2h.cin, "out", "in",
         [`self.v2h = nn.Conv2d(c2, c2, 1)   weight ${shape([L.v2h.cout, L.v2h.cin, 1, 1])}`,
          "hp = self.h(h) + self.v2h(shift_down(vp)) + self.h_emb(y)",
-         "shift_down: h at (r, c) gets vp from (r−1, c), so it never sees row r of the vertical stack"],
+         "shift_down: h at (r, c) gets vp from (r−1, c), so it never sees row r of the vertical stack (tab 3)"],
         placement(null, [{ di: -1, dj: 0, cls: "pc-k-v2h" }])));
       list.push(spatialCard(`g${st.layer}h`, "Horizontal stack · self.h (CausalConv)", L.h,
         [first ? "self.h = CausalConv(cin, c2, 1, r, 0, -r)          # first layer: excludes xᵢ"
@@ -2030,15 +2500,15 @@ function kernelsTab(root) {
 // ------------------------------------------------------------------ mount
 /**
  * Render the demo into `el`. source: urlSource(...) or the widget's traitlet source.
- * opts.tab: "blind" | "spot" | "sample" | "inpaint" | "kernels". Returns {setTab, destroy, tabs}.
+ * opts.tab: "blind" | "spot" | "shift" | "sample" | "inpaint" | "kernels". Returns {setTab, destroy, tabs}.
  */
 export async function mount(el, source, opts = {}) {
   el.replaceChildren();
   const root = h("div", { class: "pc-root" });
   el.append(root);
   // ids are stable URL keys (?tab=...); "blind" is tab 1 for links made before tab 2 existed
-  const tabDefs = [["blind", "1 · Masked convolution"], ["spot", "2 · Blind spot"], ["sample", "3 · Sampling"],
-                   ["inpaint", "4 · Inpainting"], ["kernels", "5 · Kernels in code"]];
+  const tabDefs = [["blind", "1 · Masked convolution"], ["spot", "2 · Blind spot"], ["shift", "3 · No leak"],
+                   ["sample", "4 · Sampling"], ["inpaint", "5 · Inpainting"], ["kernels", "6 · Kernels in code"]];
   const panels = {};
   const tabBtns = tabDefs.map(([id, label]) => h("button", {
     type: "button", role: "tab", "aria-selected": "false", onclick: () => setTab(id),
@@ -2048,10 +2518,11 @@ export async function mount(el, source, opts = {}) {
   const body = h("div", { class: "pc-body" });
   root.append(bar, body, info);
 
-  const tabs = { blind: maskedConvTab(root), spot: blindSpotTab(root), kernels: kernelsTab(root) };
+  const tabs = { blind: maskedConvTab(root), spot: blindSpotTab(root), shift: noLeakTab(root), kernels: kernelsTab(root) };
   panels.blind = tabs.blind.el;
   panels.kernels = tabs.kernels.el;
   panels.spot = tabs.spot.el;
+  panels.shift = tabs.shift.el;
   const placeholder = (msg) => h("div", { class: "pc-placeholder pc-muted" }, msg);
   panels.sample = placeholder("Loading model…");
   panels.inpaint = placeholder("Loading model…");
@@ -2071,7 +2542,7 @@ export async function mount(el, source, opts = {}) {
   }
   setTab(opts.tab || "blind");
   const mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
-  const onScheme = () => { syncTheme(); tabs.blind.redraw(); tabs.spot.redraw(); tabs.kernels.redraw(); };
+  const onScheme = () => { syncTheme(); for (const t of Object.values(tabs)) if (t.redraw) t.redraw(); };
   if (mq) mq.addEventListener("change", onScheme);
 
   try {
@@ -2087,6 +2558,7 @@ export async function mount(el, source, opts = {}) {
     }
     tabs.blind.attach({ gated: net, masked }, examples);
     tabs.kernels.attach({ gated: net, masked });
+    tabs.shift.attach(net, examples);
     tabs.sample = samplingTab(root, net);
     panels.sample = tabs.sample.el;
     if (examples) {
@@ -2105,7 +2577,7 @@ export async function mount(el, source, opts = {}) {
       " Runs in your browser.";
     setTab(current);
   } catch (err) {
-    info.textContent = "Could not load the model: " + err.message + ". Tabs 1, 2 and 5 still show the architecture.";
+    info.textContent = "Could not load the model: " + err.message + ". Tabs 1, 2, 3 and 6 still show the architecture.";
     info.classList.add("pc-bad");
   }
   return {

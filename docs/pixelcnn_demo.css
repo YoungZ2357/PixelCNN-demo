@@ -246,3 +246,19 @@
 .pc-bs-unlegend { flex-direction: row; flex-wrap: wrap; gap: 4px 14px; margin-top: 4px; }
 .pc-k-cone { background: var(--pc-muted-fg); opacity: 0.45; }
 .pc-k-meet { background: var(--pc-accent); }
+
+/* tab 3: no leak */
+.pc-nl { display: block; width: 100%; height: auto; margin-top: 4px; user-select: none; touch-action: none; cursor: crosshair; }
+.pc-nl-leak { fill: var(--pc-blind); fill-opacity: 0.8; }
+.pc-nl-vnode { fill: none; stroke: var(--pc-rf); stroke-width: 2; stroke-dasharray: 2 1.5; pointer-events: none; }
+.pc-nl-caps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 4px; }
+.pc-nl-table { margin-top: 6px; }
+.pc-nl-table th { padding-right: 16px; }
+.pc-nl-table td + td { padding-left: 16px; }
+.pc-nl-table tr.pc-on td:first-child { color: var(--pc-accent); }
+@media (max-width: 640px) { .pc-nl-caps { grid-template-columns: 1fr; } }
+
+/* tab 2: footprint vs reach */
+.pc-bs-fprow { margin-bottom: 14px; }
+.pc-bs-fpsvg { max-width: 760px; }
+.pc-accent-fg { color: var(--pc-accent); }

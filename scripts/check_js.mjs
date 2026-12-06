@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const dir = process.argv[2];
-const { Net, MaskedNet, logitsOf, sampler, receptiveField, kernelSlice, hopPaths, forwardReach, backwardCone } = await import(pathToFileURL(join(dir, "engine.mjs")).href);
+const { Net, MaskedNet, logitsOf, sampler, receptiveField, kernelSlice, hopPaths, forwardReach, backwardCone, gatedForward, composeFootprints } = await import(pathToFileURL(join(dir, "engine.mjs")).href);
 const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
 const fx = JSON.parse(readFileSync(join(dir, "fixtures.json"), "utf8"));
 const load = (path) => { const b = readFileSync(join(dir, path)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); };
@@ -69,6 +69,30 @@ if (fx.masked) {
   }
 }
 
+{
+  // tab 3: the same trained weights without shift_down
+  const f = fx.noshift, t = f.r * 28 + f.c, x = Float32Array.from(f.x), xf = Float32Array.from(f.x);
+  xf[t] = 1 - xf[t];
+  const off = gatedForward(net, x, f.y, { shift: false }), on = gatedForward(net, x, f.y, { shift: true });
+  const inc = logitsOf(net, x, f.y);
+  let worstOff = 0, worstOn = 0;
+  for (let p = 0; p < 784; p++) { worstOff = Math.max(worstOff, Math.abs(off[p] - f.logits[p])); worstOn = Math.max(worstOn, Math.abs(on[p] - inc[p])); }
+  check(worstOff < 2e-3 && worstOn === 0,
+        `no shift: gatedForward(shift: false) vs torch without shift_down, max diff ${worstOff.toExponential(2)}; ` +
+        `gatedForward(shift: true) vs the incremental engine, max diff ${worstOn}`);
+  const dOff = Math.abs(gatedForward(net, xf, f.y, { shift: false, rows: f.r + 1 })[t] - off[t]);
+  const dOn = Math.abs(gatedForward(net, xf, f.y, { shift: true, rows: f.r + 1 })[t] - on[t]);
+  check(dOn === 0 && dOff > 1e-3 && f.torch_delta > 1e-3 && f.torch_delta_shift < 1e-9,
+        `flipping x(${f.r},${f.c}) itself moves its logit by ${dOff.toFixed(3)} without the shift (torch ${f.torch_delta.toFixed(3)}), ` +
+        `by ${dOn} with it (torch ${f.torch_delta_shift.toExponential(1)})`);
+  let diff = 0;
+  for (const g of f.receptive) {
+    const cone = backwardCone("gated-noshift", g.layers, 16, 16, g.r, g.c, 3, 7)[0].x;
+    for (let q = 0; q < 256; q++) diff += !!cone[q] !== !!g.set[q];
+  }
+  check(diff === 0, `no shift: receptive fields, ${diff} cells differ from torch gradients without shift_down`);
+}
+
 const byKind = {};
 for (const f of fx.receptive) {
   const key = `${f.kind}${f.k_first ? ` (${f.k_first}x${f.k_first} first)` : ""}`;
@@ -79,6 +103,34 @@ for (const f of fx.receptive) {
   if (diff) console.log(`  ${key} L=${f.layers} (${f.r},${f.c}): ${diff} cells differ`);
 }
 for (const [k, d] of Object.entries(byKind)) check(d === 0, `receptive fields, ${k}: ${d} cells differ from torch gradients`);
+
+// tab 2, footprint vs reach: one layer's footprint composed L times is the PixelCNN's field,
+// cell for cell. For the Gated PixelCNN it predicts the same wedge: in the rows the PixelCNN's
+// field spans, it reaches no earlier pixel the PixelCNN misses, while the real (torch) field does.
+{
+  let origDiff = 0, compWedge = 0, realWedge = 0;
+  const key = (f) => `${f.layers}:${f.r}:${f.c}:${f.k_first ?? 3}`, orig = new Map();
+  for (const f of fx.receptive) {
+    if (f.kind !== "original") continue;
+    orig.set(key(f), f.set);
+    const comp = composeFootprints("original", f.layers, f.n, f.n, f.r, f.c, f.k ?? 3, f.k_first ?? 3);
+    for (let q = 0; q < f.n * f.n; q++) origDiff += comp[q] !== f.set[q];
+  }
+  for (const f of fx.receptive) {
+    if (f.kind !== "gated") continue;
+    const comp = composeFootprints("gated", f.layers, f.n, f.n, f.r, f.c, f.k ?? 3, f.k_first ?? 3), o = orig.get(key(f));
+    let top = f.r;
+    for (let q = 0; q < f.n * f.n; q++) if (o[q]) top = Math.min(top, (q / f.n) | 0);
+    for (let q = top * f.n; q < f.r * f.n + f.c; q++) {
+      if (o[q]) continue;
+      compWedge += comp[q];
+      realWedge += f.set[q];
+    }
+  }
+  check(origDiff === 0, `footprint composed: PixelCNN, ${origDiff} cells differ from torch gradients`);
+  check(compWedge === 0 && realWedge > 0,
+        `footprint composed: Gated, in the PixelCNN's blind spot ${compWedge} cells composed vs ${realWedge} real (torch)`);
+}
 
 // tab 2 draws hopPaths(): its per-pixel depth must reproduce receptiveField() at every depth, and
 // every path must run from the output, one layer per hop, to the pixel

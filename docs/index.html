@@ -72,6 +72,16 @@
       Below, the same pixel is unrolled layer by layer. Its information (colour) drifts down and to the right in the
       PixelCNN and never meets the nodes that feed x<sub>i</sub> (grey), in any layer. No single layer is to blame,
       since every layer allows the same hops. In the Gated PixelCNN the two meet (orange) in every layer.</li>
+    <li>Switch the blind-spot tab to <i>Footprint vs reach</i>. Per layer, both models read nearly the same cells, and
+      composing that footprint layer after layer predicts the same wedge for both. That prediction is exact for the
+      PixelCNN, which has one feature map. The Gated PixelCNN has two, and the vertical stack's sideways hop is hidden
+      from the footprint because it reaches the horizontal stack only after <code>shift_down</code>. The real network
+      fills the wedge (orange).</li>
+    <li><b>No leak.</b> The vertical stack's kernel covers the current row, so its feature at (r, c) depends on
+      x<sub>i</sub> and the pixels right of it (middle grid, red). The horizontal stack never reads that feature:
+      <code>shift_down</code> hands it the one from the row above (left grid), which depends on earlier rows only.
+      Switch <i>shift_down off</i> and x<sub>i</sub>'s field takes in x<sub>i</sub> itself. The table runs the trained
+      weights both ways. Flip x<sub>i</sub> and its output moves by exactly 0 with the shift, and a lot without it.</li>
     <li><b>Sampling.</b> Pick a digit and press <i>Sample</i>. Each pixel needs its own pass through the network,
       because it depends on the pixels just drawn: 784 passes, one after another. The bar shows the model's
       p(x<sub>i</sub> = 1) for the pixel being drawn. It is near 0 or 1 inside strokes and background, and uncertain at edges.</li>
@@ -82,7 +92,7 @@
       but continue the strokes. Try conditioning on another class to see how far the model will bend the top half.
       Then switch to <i>keep bottom half</i>. The top now comes first in raster order, so it is generated
       without any knowledge of the bottom, and the halves rarely fit. The −log p of the kept half shows it.</li>
-    <li><b>Kernels in code.</b> Tab 5 shows each layer's tensors as the PyTorch code defines them, with the trained
+    <li><b>Kernels in code.</b> Tab 6 shows each layer's tensors as the PyTorch code defines them, with the trained
       values. In the Gated PixelCNN, the vertical kernel (4×7 in layer 1) covers the current row too, which is why
       it is shifted down one row before it reaches the horizontal stack. The horizontal kernel (1×3) is cropped by a
       negative padding so it stops just left of x<sub>i</sub>. The original PixelCNN keeps full square kernels and

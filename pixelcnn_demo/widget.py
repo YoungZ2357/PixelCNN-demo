@@ -9,12 +9,12 @@ _STATIC = Path(__file__).parent / "static"
 
 
 class PixelCNNDemo(anywidget.AnyWidget):
-    """The five-tab demo (masked convolution, blind spot, sampling, inpainting, kernels in code),
+    """The six-tab demo (masked convolution, blind spot, no leak, sampling, inpainting, kernels in code),
     running the model in the browser.
 
         demo = PixelCNNDemo.from_run("runs/gated")
         demo            # display
-        demo.tab = "sample"   # "blind" | "spot" | "sample" | "inpaint" | "kernels", synced both ways
+        demo.tab = "sample"   # "blind" | "spot" | "shift" | "sample" | "inpaint" | "kernels", synced both ways
     """
     _esm = _STATIC / "pixelcnn_demo.js"
     _css = _STATIC / "pixelcnn_demo.css"

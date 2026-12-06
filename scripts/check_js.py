@@ -11,10 +11,15 @@
 4. with a MaskedPixelCNN run: its logits and sampling, as in 1 and 2, and the blind spot: flipping
    every pixel in the blind spot of a target pixel leaves that pixel's logit unchanged, in PyTorch
    and, bit for bit, in JS (tab 1 relies on that).
-5. kernels: the kernels tab 5 shows (kernelSlice) equal PyTorch's weight tensors exactly,
+5. kernels: the kernels tab 6 shows (kernelSlice) equal PyTorch's weight tensors exactly,
    W[o, ci] of every spatial conv for a few (o, ci), and weight * mask for the masked convs.
 6. hop paths: the per-pixel depths tab 2 draws (hopPaths) reproduce receptiveField() at every depth.
    Run forward from one pixel (forwardReach), the same graph reaches xᵢ exactly when it should.
+7. footprint vs reach (tab 2): one layer's footprint composed L times equals the PixelCNN's field,
+   and for the Gated PixelCNN predicts the same blind spot, which its real field fills.
+8. no shift (tab 3): with shift_down removed from model.py, the trained model's logits match JS
+   gatedForward(shift: false), its receptive fields match backwardCone("gated-noshift"), and
+   flipping xᵢ itself moves its own logit, while with the shift it does not move at all.
 """
 import argparse
 import json
@@ -56,15 +61,44 @@ def naive_sample(model, y, u):
     return x.flatten()
 
 
-def arch_field(config, r, c, n=28):
+def no_shift():
+    """Context: the Gated PixelCNN with shift_down removed (h reads v at its own row)."""
+    return mock.patch("pixelcnn_demo.model.shift_down", lambda t: t)
+
+
+def arch_field(config, r, c, n=28, noshift=False):
     """Input pixels that reach output (r, c), from the architecture alone: the nonzero input
     gradient of a random-weight model with this config (ReLU swapped for tanh, so no unit is dead)."""
     torch.manual_seed(0)
     m = build({**config, "channels": 4, "head": 4}).double()
     x = torch.rand(1, 1, n, n, dtype=torch.float64, requires_grad=True)
     with mock.patch("torch.nn.functional.relu", torch.tanh):
-        m.features(x, torch.tensor([0]))[0, :, r, c].sum().backward()
+        if noshift:
+            with no_shift():
+                m.features(x, torch.tensor([0]))[0, :, r, c].sum().backward()
+        else:
+            m.features(x, torch.tensor([0]))[0, :, r, c].sum().backward()
     return (x.grad[0, 0] != 0).flatten()
+
+
+def noshift_fixtures(model, img, y):
+    """Tab 3: logits without shift_down, before and after flipping x at BLIND_TARGET itself."""
+    r, c = BLIND_TARGET
+    t = r * 28 + c
+    flipped = img.clone()
+    flipped[t] = 1 - flipped[t]
+    out = {"x": img.int().tolist(), "y": y, "r": r, "c": c, "receptive": []}
+    with torch.no_grad():
+        run = lambda im: model(im.reshape(1, 1, 28, 28).double(), torch.tensor([y])).flatten()
+        with no_shift():
+            out["logits"], b = run(img).tolist(), run(flipped)
+        out["torch_delta"] = abs(b[t] - out["logits"][t]).item()
+        out["torch_delta_shift"] = abs(run(flipped)[t] - run(img)[t]).item()
+    for layers in (1, 3, 6):
+        for rr, cc in ((5, 9), (10, 8), (15, 15)):
+            g = arch_field({"layers": layers, "k_first": 7, "k": 3}, rr, cc, 16, noshift=True)
+            out["receptive"].append({"layers": layers, "r": rr, "c": cc, "set": g.int().tolist()})
+    return out
 
 
 def receptive_fixtures(n=16):
@@ -162,6 +196,9 @@ def main():
         print(f"no {args.masked_run}/model.pt: skipping the MaskedPixelCNN checks")
 
     fixtures["kernels"] = kernel_fixtures(model, masked)
+    fixtures["noshift"] = ns = noshift_fixtures(model, *images[0])
+    print(f"no shift: flipping x{BLIND_TARGET} itself moves its torch logit by {ns['torch_delta']:.3f} "
+          f"(with the shift: {ns['torch_delta_shift']:.1e})")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
