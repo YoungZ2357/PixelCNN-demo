@@ -1,0 +1,69 @@
+{
+ "args": {
+  "M": 50,
+  "N": 32,
+  "r_list": [
+   0,
+   2,
+   4,
+   6,
+   8,
+   10,
+   12,
+   14,
+   16,
+   18,
+   20,
+   22,
+   24,
+   26,
+   28
+  ],
+  "tau": 0.9,
+  "temperature": 1.0,
+  "seed": 0,
+  "device": "auto",
+  "chunk_size": 1024,
+  "mem_fraction": 0.85,
+  "seed_source": "test",
+  "out_dir": "experiments/results/commit_row/test",
+  "classifier": "/root/experiment/commit_row_cloud/experiments/results/classifier/model.pt",
+  "save_seeds": 4,
+  "save_n": 8,
+  "fresh": false,
+  "keep_partial": false
+ },
+ "run_info": {
+  "git": "",
+  "device": "cuda",
+  "torch": "2.8.0+cu128",
+  "weights": "docs/bundle (float16-rounded, same as the JS demo)",
+  "model_config": {
+   "channels": 64,
+   "layers": 12,
+   "k_first": 7,
+   "k": 3,
+   "head": 256,
+   "n_classes": 10
+  },
+  "condition": "unconditional (y = null class 10) for seeds and completions",
+  "seed_temperature": null,
+  "n_completions_sampled": 22400,
+  "cost_row_units": 177184000,
+  "chunks": 22,
+  "chunks_resumed": 0,
+  "seconds_note": null,
+  "seconds": {
+   "seeds": 0.6201269626617432,
+   "complete": 1031.9916825294495,
+   "classify": 0.11701536178588867,
+   "total": 1033.0962159633636
+  },
+  "peak_cuda_mem_mb": 1984.59423828125,
+  "peak_cuda_reserved_mb": 16886.0,
+  "checks": {
+   "prefix_unchanged": true,
+   "A_28_equals_1": true
+  }
+ }
+}

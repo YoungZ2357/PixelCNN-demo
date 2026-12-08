@@ -1,0 +1,6 @@
+# Development / smoke-test outputs, not used in the report
+report/commit_row/dev/
+# Per-pixel posterior dumps (~4 MB each), regenerable with posterior.py
+report/commit_row/*/posterior/posterior.npz
+# Cloud bundle zips
+report/commit_row/dist/

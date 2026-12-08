@@ -1,0 +1,249 @@
+% Commit-row experiment: report sections.
+% Numbers: experiments/results/commit_row/INDEX.md and experiments/commit_row/FINDINGS.md.
+% Figures are referenced from experiments/results/commit_row/; set \graphicspath in the main file, e.g.
+%   \graphicspath{{../../results/commit_row/}}
+% Packages used: amsmath, amssymb, booktabs, graphicx.
+% Lines marked TODO need the user's input (project-level text).
+
+\section{Introduction}
+% TODO: project-level introduction (the Gated PixelCNN demo). Suggested paragraph for this experiment:
+An autoregressive image model generates an image one pixel at a time in raster order, so at every
+step it has to keep the rest of the image consistent with what has already been drawn. For
+handwritten digits this raises a simple question: \emph{after how many rows is the digit's class
+decided?} We answer it for a Gated PixelCNN trained on binarized MNIST. We freeze the first $r$ rows
+of a digit, let the model complete the rest many times, and measure how fast the class of the
+completions converges to the class of the original digit. We measure this in two independent ways:
+by sampling and classifying the completions, and by the model's own Bayesian posterior over classes,
+which needs neither sampling nor a classifier.
+
+\section{Related Work}
+% TODO. Suggested references: PixelRNN / PixelCNN (van den Oord, Kalchbrenner and Kavukcuoglu,
+% ICML 2016); Gated PixelCNN and class-conditional PixelCNN (van den Oord et al., NeurIPS 2016);
+% the null-class training used for the unconditional mode (as in classifier-free guidance,
+% Ho and Salimans, 2022); the Miller--Madow entropy bias correction (Miller, 1955).
+
+\section{Methods}
+
+\subsection{Model and classifier}
+The generator is a class-conditional Gated PixelCNN (12 gated layers, 64 channels) on binarized
+$28\times28$ MNIST. Each pixel is a Bernoulli variable with logit $\ell_t$, and a pixel is sampled
+as $x_t = \mathbb{1}[u_t < \sigma(\ell_t)]$ with $u_t \sim \mathcal{U}(0,1)$. During training the
+class label was replaced by an extra null class with probability $0.1$, so the same network also
+models the unconditional distribution $p_\varnothing(x)$. All completions in this experiment use the
+null class, i.e.\ the model is never told the digit's class. We use the float16-rounded weights that
+are shipped with the web demo. A separate CNN classifier (99.26\% test accuracy) labels digits.
+
+\subsection{Commit-row protocol}
+For a seed image $s$ we freeze its first $r$ rows ($28r$ pixels). Here $r$ is a
+\emph{number} of rows, from $r = 0$ (nothing frozen) to $r = 28$ (the whole image), evaluated on the
+grid $r \in \{0, 2, \dots, 28\}$ in steps of two. Row \emph{indices}, used below for the ink rows,
+are 0-indexed ($0, \dots, 27$), so freezing $r$ rows keeps rows $0, \dots, r-1$.
+We sample the remaining pixels $N$ times with the unconditional model. Let $c^*$ be the
+classifier's label for the full seed and $\hat y_{r,k}$ its label for completion $k$. Per seed and
+$r$ we record
+\begin{align}
+  p_r(c) &= \tfrac{1}{N}\textstyle\sum_k \mathbb{1}[\hat y_{r,k} = c], &
+  H_r &= -\textstyle\sum_c p_r(c)\log_2 p_r(c), &
+  A_r &= p_r(c^*),
+\end{align}
+and the fraction of completions whose maximum classifier probability is below $0.5$. With $N=32$,
+$A_r \ge 0.9$ means that at least 29 of the 32 completions are classified as $c^*$.
+
+\paragraph{Commit row.} Given a threshold $\tau$ (default $0.9$), the commit row $r^*$ is the
+smallest $r$ such that $A_{r'} \ge \tau$ for every $r' \ge r$ in the grid. Because $A_r$ is not
+monotone, we also record the first crossing $r_\tau$ (the first $r$ with $A_r \ge \tau$), the onset
+$r_{0.5}$ (the first $r$ with $A_r \ge 0.5$), and the lock width $r^* - r_{0.5}$. A seed
+\emph{reopens} if $r_\tau < r^*$, i.e.\ it reached $\tau$ and then fell below it again. To relate
+$r^*$ to the digit's shape we use the first and last rows containing ink, $i_{\mathrm{top}}$ and
+$i_{\mathrm{bot}}$, and the locked ink fraction $(r^* - i_{\mathrm{top}})/(i_{\mathrm{bot}} -
+i_{\mathrm{top}} + 1)$.
+
+\subsection{The model's own posterior}
+The conditional model gives the exact log-likelihood of every prefix in one forward pass per class.
+With a uniform prior over the ten digits,
+\begin{equation}
+  p(y \mid x_{<T}) = \operatorname{softmax}_y\Big(\textstyle\sum_{t<T} \log p(x_t \mid x_{<t}, y)\Big),
+\end{equation}
+which we evaluate at $T = 28r$ to obtain $r^*_{\mathrm{post}}$, defined like $r^*$ with
+$p(c^* \mid \text{first } r \text{ rows})$ in place of $A_r$. A seed whose full-image posterior
+$p(c^* \mid s)$ stays below $\tau$ never locks and is excluded from the medians. If the
+unconditional model were exactly the class mixture and the classifier were always right, then
+$\mathbb{E}[A_r] = p(c^* \mid \text{first } r \text{ rows})$. We check the mixture assumption with
+\begin{equation}
+  \mathrm{mix\_gap}(x) = \log p_\varnothing(x) - \log \textstyle\sum_y \tfrac{1}{10}\, p(x \mid y),
+\end{equation}
+which is $0$ when the two agree. Used as a classifier, the posterior reaches 98.2\% accuracy on
+1000 class-balanced real test images, where the mean mix\_gap is $-2.0$ nats.
+
+\subsection{Seeds, randomness and statistics}
+We use two seed sets of $M = 50$ images each: \textbf{test}, 5 real MNIST test images per class,
+and \textbf{model}, 50 unconditional samples of the model itself (temperature 1). Each completion's
+784 uniforms are drawn from a seeded stream keyed by (seed index, $r$, repetition), so results do
+not depend on batching, and the first $n$ completions of a run with larger $N$ are exactly an
+$n$-completion run. Confidence intervals are 95\% percentile bootstraps over seeds; group
+differences use independent bootstraps of the two groups and a Mann--Whitney test. The batched
+sampler was checked against a naive pixel-by-pixel implementation and for causality (no frozen
+pixel changes, and $A_{28} = 1$).
+
+\section{Experiments}
+
+\subsection{Setup}
+$M = 50$ seeds per set, $N = 32$ completions per (seed, $r$), $r \in \{0, 2, \dots, 28\}$,
+$\tau = 0.9$, temperature $1$; 24{,}000 completions per seed set. The test set is the main result;
+the model set is a control. To check the estimation error of $N = 32$ we reran the test seeds with
+$N = 128$ (96{,}000 completions); its first 32 completions are identical to the $N = 32$ run for
+all 24{,}000 (seed, $r$, repetition) triples, so the larger run extends the smaller one. Group
+comparisons use $N = 32$ for both sets.
+
+\subsection{When does the class lock?}
+\begin{table}[t]
+  \centering
+  \caption{Per-seed quantities (medians). Differences are test $-$ model with 95\% bootstrap CIs;
+  $p$ from a Mann--Whitney test. All values at $N = 32$. $^\dagger$At $N = 128$ the test-seed share
+  drops to 0.10; about half of the reopenings at $N = 32$ are sampling noise.}
+  \label{tab:commit}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lcccc}
+    \toprule
+    Quantity & test & model & test $-$ model & $p$ \\
+    \midrule
+    $r^*$ (sampled $A_r$)                 & 16    & 20    & $-4$ $[-6,-1]$            & 0.0005 \\
+    first crossing $r_\tau$               & 14    & 18    & $-4$ $[-7,-1]$            & 0.001 \\
+    $r^*_{\mathrm{post}}$ (posterior)     & 12    & 14    & $-2$ $[-6,2]$             & 0.15 \\
+    lock width $r^* - r_{0.5}$            & 4     & 6     & $-2$ $[-4,2]$             & 0.25 \\
+    locked ink fraction                   & 0.54  & 0.68  & $-0.15$ $[-0.31,-0.04]$   & 0.0006 \\
+    mix\_gap (nats)                       & $-2.1$ & $+4.0$ & $-6.2$ $[-7.4,-4.8]$    & $<10^{-4}$ \\
+    share of seeds that reopen$^\dagger$  & 0.22  & 0.22  &                           & \\
+    posterior agrees with classifier      & 98\%  & 70\%  &                           & \\
+    seeds never locking on $c^*$ (post.)  & 2     & 19    &                           & \\
+    corr.\ of $A_r$ and posterior         & 0.88  & 0.68  &                           & \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{test/figures/curves.pdf}
+  \caption{Agreement $A_r$ and class entropy $H_r$ against the number of frozen rows, test seeds
+  (mean and 95\% bootstrap band).}
+  \label{fig:curves}
+\end{figure}
+
+Table~\ref{tab:commit} and Fig.~\ref{fig:curves} summarize the results. On real digits the class
+locks at a median of $r^* = 16$ rows (95\% CI of the median $[14,16]$). The ink of these digits spans rows 5 to 23 on
+average, so the class is decided when about half of the stroke height is visible
+(locked ink fraction 0.54; 0.50 at $N = 128$). Freezing only blank rows carries very little class
+information: $A = 0.12$ versus $0.10$ at $r = 0$. The difference is small but resolvable at
+$N = 128$ (paired difference $+0.027$, 95\% CI $[0.009, 0.046]$), and the posterior on a blank
+prefix is $0.15$ on average; the number of blank rows tells the model where the digit starts.
+Locking is abrupt: $A_r$ rises from $0.5$ to $\tau$ within a median of 4 rows. It is not always
+monotone: at $N = 32$, 22\% of the seeds reach $\tau$ and later fall below it again, but at
+$N = 128$ only 10\% do (5 of the same 11 seeds), so about half of the apparent reopenings are
+sampling noise of $A_r$ near the threshold. Drops larger than $0.3$ between neighbouring rows are
+rare (0.04 per seed; 0.02 at $N = 128$), so reopening is a small dip rather than a change of class.
+The median $r^*$ and first crossing $r_\tau$ are the same at $N = 128$ (16 and 14).
+
+\subsection{Agreement with the model's posterior}
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{test/posterior/posterior_vs_A.pdf}
+  \caption{Sampled agreement $A_r$ against the model's posterior $p(c^* \mid \text{first } r
+  \text{ rows})$, test seeds.}
+  \label{fig:posterior}
+\end{figure}
+
+The posterior gives the same picture without any sampling or classifier
+(Fig.~\ref{fig:posterior}). On test seeds it correlates with $A_r$ at $0.88$ (mean absolute
+difference $0.10$) and agrees with the classifier on the full seed for 98\% of the seeds. It locks
+about four rows earlier ($r^*_{\mathrm{post}} = 12$). The remaining gap is not an effect of finite
+$N$: at $N = 128$ the correlation ($0.89$) and mean difference ($0.10$) are unchanged. $A_r$ also
+reflects the classifier's errors on half-formed completions and the mismatch between the
+unconditional model and the class mixture (mix\_gap $\neq 0$), neither of which enters the
+posterior.
+
+\subsection{Model seeds as a control}
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{compare/compare.pdf}
+  \caption{Test seeds versus model seeds. Left: $A_r$ and posterior curves. Right: cumulative
+  distributions of $r^*$ and $r^*_{\mathrm{post}}$.}
+  \label{fig:compare}
+\end{figure}
+
+Seeds generated by the model itself lock later ($r^* = 20$, $-4$ rows for test seeds, $p =
+0.0005$; Fig.~\ref{fig:compare}). For these seeds the mixture assumption fails: the unconditional
+model assigns them a median of $e^{4} \approx 55$ times more probability than the class mixture does (mix\_gap $+4.0$
+nats, versus $-2.1$ on test seeds). Many of them do not look like any particular class to the model:
+its posterior agrees with the classifier on only 70\% of them, and for 19 of the 50 its posterior
+on $c^*$ never reaches $\tau$. The $r^*$ measured on model seeds therefore mixes the locking of the
+class with the ambiguity of the seed itself, which is why the test seeds carry the main result.
+
+\subsection{Sensitivity}
+\begin{table}[t]
+  \centering
+  \caption{Median commit row (95\% bootstrap CI of the median) for several thresholds $\tau$. In
+  parentheses: seeds whose posterior never reaches $\tau$, excluded from the median. The posterior
+  does not depend on $N$.}
+  \label{tab:tau}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lccccc}
+    \toprule
+    & \multicolumn{3}{c}{test seeds} & \multicolumn{2}{c}{model seeds} \\
+    $\tau$ & $r^*$, $N{=}32$ & $r^*$, $N{=}128$ & $r^*_{\mathrm{post}}$ & $r^*$ & $r^*_{\mathrm{post}}$ \\
+    \midrule
+    0.70 & 12 $[11,14]$ & 12 $[10,14]$ & 10 $[8,11]$ (2)  & 16 $[16,20]$ & 10 $[10,16]$ (17) \\
+    0.80 & 14 $[12,15]$ & 14 $[12,15]$ & 10 $[8,12]$ (2)  & 18 $[16,20]$ & 12 $[10,16]$ (17) \\
+    0.85 & 16 $[14,16]$ & 14 $[12,16]$ & 10 $[10,12]$ (2) & 20 $[16,20]$ & 11 $[10,16]$ (18) \\
+    0.90 & 16 $[14,16]$ & 16 $[14,16]$ & 12 $[10,12]$ (2) & 20 $[17,20]$ & 14 $[10,16]$ (19) \\
+    0.95 & 16 $[16,18]$ & 16 $[15,18]$ & 12 $[12,14]$ (4) & 20 $[18,22]$ & 14 $[11,17]$ (20) \\
+    0.99 & 18 $[16,18]$ & 18 $[18,20]$ & 14 $[12,16]$ (6) & 21 $[20,22]$ & 16 $[14,19]$ (24) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Threshold.} Raising $\tau$ from 0.7 to 0.99 moves the test-seed $r^*$ from 12 to 18,
+and $r^* \in \{14, 16\}$ for $\tau \in [0.85, 0.95]$ (Table~\ref{tab:tau}); $N = 32$ and
+$N = 128$ never differ by more than one grid step. At every $\tau$ the posterior
+locks earlier than the sampled agreement, and model seeds lock later than test seeds, so the
+qualitative conclusions do not depend on the choice $\tau = 0.9$; the exact row moves by about
+$\pm 3$.
+
+\paragraph{Entropy estimator and $N$.} The plug-in entropy is biased low for small $N$. We compare
+it with the Miller--Madow correction $H + (K-1)/(2N\ln 2)$, where $K$ is the number of classes
+observed. The bias matters mainly for small $r$. At $r = 0$, where the true value is close to
+$\log_2 10 = 3.32$ bits, the plug-in estimate is 3.08 bits at $N = 32$ and 3.26 at $N = 128$, and
+the corrected estimates are 3.27 and 3.31. At $r = 12$ the plug-in estimates are 0.99 ($N = 32$)
+and 1.05 ($N = 128$), and the corrected ones 1.04 and 1.07. The corrected $N = 32$ curve therefore
+matches the $N = 128$ curve, and the shape of $H_r$ in the locking region is not an artifact of the
+estimator. Using only the first $n$ of the completions, the median $r^*$ of the test seeds is 15,
+16, 16, 16, 16, 16 for $n = 4, 8, \dots, 128$ (model seeds: 19, 20, 20, 20 for $n = 4, \dots,
+32$); per seed, $r^*$ is identical at $N = 32$ and $N = 128$ for 36 of 50 seeds and moves by one
+grid step for 10. In the locking region the class entropy of the completions stays clearly
+higher than the posterior entropy (1.05 versus 0.42 bits at $r = 12$, $N = 128$); since it does not
+shrink with $N$, it is not small-sample bias but the same classifier and mixture effects that
+separate $A_r$ from the posterior.
+
+\paragraph{Results we do not claim.} On model seeds $r^*$ correlates with the first ink row
+(Spearman $0.48$), but on test seeds the correlation is only $0.20$ ($0.22$ with the last ink row;
+$0.25$ and $0.25$ at $N = 128$),
+so we do not report a dependence of $r^*$ on where the digit starts. With 5 seeds per class the
+per-class intervals overlap widely, and we make no per-class claims.
+
+\section{Conclusion and Discussion}
+For real MNIST digits, an unconditional Gated PixelCNN commits to the digit's class after about
+12--16 of 28 rows, when roughly half of the stroke is visible. For an individual digit the
+commitment is abrupt (about 4 rows from chance to locked), and about one in ten digits briefly
+reopens after locking. Two independent measurements, sampling with a classifier and the model's
+exact Bayesian posterior, agree closely, and the conclusions hold across thresholds
+$\tau \in [0.7, 0.99]$ and from 8 to 128 completions per prefix. On the model's own samples the class
+locks later, and the model's unconditional distribution is not the mixture of its class-conditional
+ones, so analyses that probe a generative model with its own samples can be confounded by how
+ambiguous those samples are.
+
+\paragraph{Limitations.} One model and one dataset; 50 seeds per set, too few for per-class
+conclusions; rows are sampled in steps of 2, which sets the resolution of every reported row; $c^*$
+and $A_r$ depend on the classifier, while the posterior depends on the calibration of the
+conditional model; ``locking'' describes this model's response to a prefix, not when a human would
+recognize the digit; the weights are the float16-rounded demo weights.

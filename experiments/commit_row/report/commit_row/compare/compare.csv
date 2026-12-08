@@ -1,0 +1,18 @@
+quantity,main,test,test_minus_main,diff_lo,diff_hi,mannwhitney_p,n_main,n_test
+r_star (median),20.0,16.0,-4.0,-6.0,-1.0,0.00049,50,50
+first_tau (median),18.0,14.0,-4.0,-7.0,-1.0,0.001,50,50
+lock_width (median),6.0,4.0,-2.0,-4.0,2.0,0.25247,50,50
+ink_frac (median),0.6842,0.5382,-0.1461,-0.3048,-0.044,0.0006,50,50
+n_reversals (median),0.0,0.0,0.0,0.0,0.0,0.01455,50,50
+r_star_post_grid (median),14.0,12.0,-2.0,-6.0,2.0,0.1482,31,48
+post_cstar_full (median),0.9965,1.0,0.0035,0.0003,0.1446,0.0,50,50
+mix_gap_full_nats (median),4.0404,-2.1089,-6.1493,-7.4407,-4.8356,0.0,50,50
+seed_confidence (median),0.9871,1.0,0.0129,0.0004,0.0898,0.0,50,50
+n_seeds,50.0,50.0,,,,,,
+ambiguous_seeds (conf < 0.5),2.0,0.0,,,,,,
+share_reopened,0.22,0.22,,,,,,
+"spearman(r_star, ink_top)",0.4812,0.1993,,,,,,
+post_argmax_eq_cstar,0.7,0.98,,,,,,
+never_lock_post_on_cstar,19.0,2.0,,,,,,
+"pearson(A_r, posterior) 0<r<28",0.6794,0.8831,,,,,,
+mean |A_r - posterior| 0<r<28,0.1949,0.0993,,,,,,

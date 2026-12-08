@@ -1,0 +1,7 @@
+# torch / torchvision: on Colab, Kaggle and most GPU images they are already installed; pip keeps
+# the installed CUDA build when it satisfies these bounds. Tested locally with torch 2.11 + cu128.
+torch>=2.4
+torchvision>=0.19
+numpy
+scipy
+matplotlib
