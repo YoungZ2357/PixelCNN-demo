@@ -2962,7 +2962,19 @@ export async function mount(el, source, opts = {}) {
   const tabBtns = tabDefs.map(([id, label]) => h("button", {
     type: "button", role: "tab", "aria-selected": "false", onclick: () => setTab(id),
   }, label));
-  const bar = h("div", { class: "pc-tabs", role: "tablist" }, ...tabBtns);
+  // The talk uses the first three tabs; the rest stay behind "Show more" until asked for.
+  const TALK_TABS = 3;
+  let showMore = false;
+  const moreBtn = h("button", { type: "button", class: "pc-tabs-more", "aria-expanded": "false",
+                                onclick: () => setShowMore(!showMore) }, "Show more");
+  function setShowMore(v) {
+    showMore = v;
+    tabBtns.forEach((b, i) => { if (i >= TALK_TABS) b.hidden = !v; });
+    moreBtn.textContent = v ? "Show less" : "Show more";
+    moreBtn.setAttribute("aria-expanded", String(v));
+    if (!v && current && tabDefs.findIndex(([id]) => id === current) >= TALK_TABS) setTab(tabDefs[0][0]);
+  }
+  const bar = h("div", { class: "pc-tabs", role: "tablist" }, ...tabBtns, moreBtn);
   const info = h("div", { class: "pc-info pc-muted" }, "Loading model…");
   const body = h("div", { class: "pc-body" });
   root.append(bar, body, info);
@@ -2991,7 +3003,9 @@ export async function mount(el, source, opts = {}) {
     if (tabs[id] && tabs[id].redraw) tabs[id].redraw();
     if (opts.onTab) opts.onTab(id);
   }
-  setTab(tabDefs.some(([id]) => id === opts.tab) ? opts.tab : "sample");
+  const startTab = tabDefs.some(([id]) => id === opts.tab) ? opts.tab : "sample";
+  setShowMore(tabDefs.findIndex(([id]) => id === startTab) >= TALK_TABS);  // a link to an extra tab opens them
+  setTab(startTab);
   const mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
   const onScheme = () => { syncTheme(); for (const t of Object.values(tabs)) if (t.redraw) t.redraw(); };
   if (mq) mq.addEventListener("change", onScheme);

@@ -318,3 +318,9 @@
 .pc-cr-tiptext { font-size: 11.5px; fill: var(--pc-fg); font-variant-numeric: tabular-nums; pointer-events: none; }
 .pc-cr-tipdigit { font-weight: 700; }
 .pc-cr-tipmuted { fill: var(--pc-muted-fg); }
+.pc-tabs .pc-tabs-more {
+  margin-left: auto; align-self: center; font-size: 13px; padding: 3px 12px; margin-bottom: 4px;
+  border: 1px solid var(--pc-border); border-radius: 999px; color: var(--pc-muted-fg);
+}
+.pc-tabs .pc-tabs-more:hover { color: var(--pc-fg); background: var(--pc-surface); }
+.pc-tabs button[hidden] { display: none; }
