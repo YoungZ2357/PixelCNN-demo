@@ -311,3 +311,10 @@
   .pc-cr-steps { grid-template-columns: 1fr 1fr; }
   .pc-cr-exp { grid-template-columns: 1fr; }
 }
+.pc-cr-live { cursor: crosshair; touch-action: none; }
+.pc-cr-hover-line { fill: none; stroke: var(--pc-fg); stroke-width: 2.6; stroke-linejoin: round; pointer-events: none; }
+.pc-cr-hover-dot { fill: var(--pc-fg); stroke: var(--pc-bg); stroke-width: 1.5; pointer-events: none; }
+.pc-cr-tipbox { fill: var(--pc-bg); stroke: var(--pc-border); pointer-events: none; }
+.pc-cr-tiptext { font-size: 11.5px; fill: var(--pc-fg); font-variant-numeric: tabular-nums; pointer-events: none; }
+.pc-cr-tipdigit { font-weight: 700; }
+.pc-cr-tipmuted { fill: var(--pc-muted-fg); }

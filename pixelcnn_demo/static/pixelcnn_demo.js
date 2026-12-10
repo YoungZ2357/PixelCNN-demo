@@ -2182,7 +2182,8 @@ function commitRowTab(root, source) {
   // ---------------------------------------------------------------- view 1: one sample, live
   const canvas = imageCanvas();
   const bars = classBars(K);
-  const liveSvg = crSvg("model's belief in each class against rows drawn");
+  const liveSvg = crSvg("model's belief in each class against rows drawn; hover a curve to see its digit");
+  liveSvg.classList.add("pc-cr-live");
   const pixelText = h("span", { class: "pc-muted" }, "pixel –");
   const leadText = h("div", { class: "pc-cr-lead" }, "Press Sample.");
   const sampleBtn = h("button", { type: "button", class: "pc-btn pc-primary", onclick: () => start() }, "Sample");
@@ -2223,8 +2224,57 @@ function commitRowTab(root, source) {
       liveSvg.append(sv("line", { x1: X(rStar), x2: X(rStar), y1: Y(0), y2: Y(1), class: "pc-cr-rstar" }),
                      sv("text", { x: X(rStar) + 3, y: Y(0.06), class: "pc-cr-rstarlabel" }, `r* = ${rStar}`));
     }
+    liveAxes = { X, Y };
+    drawHover();
     return { lead, rStar };
   }
+
+  // Hover: the curve nearest the pointer at the hovered row is highlighted and labelled with its digit.
+  let hover = null, liveAxes = null;   // hover: pointer in SVG units
+  const hoverG = sv("g", { class: "pc-cr-hover" });
+  function drawHover() {
+    hoverG.replaceChildren();
+    hoverG.remove();
+    if (!hover || !trace || !liveAxes || trace.t === 0) return;
+    const { X, Y } = liveAxes;
+    const row = ((hover.x - CH.l) / (CH.w - CH.l - CH.r)) * H;
+    if (row < -0.5 || row > trace.t / W + 0.5) return;
+    const t = Math.max(0, Math.min(trace.t, Math.round(row * W)));
+    let yb = 0, dist = Infinity;
+    for (let y = 0; y < K; y++) {
+      const d = Math.abs(Y(trace.pix[t * K + y]) - hover.y);
+      if (d < dist) { dist = d; yb = y; }
+    }
+    if (dist > 22) return;
+    const pts = [];
+    for (let q = 0; q <= trace.t; q += 2) pts.push([X(q / W), Y(trace.pix[q * K + yb])]);
+    pts.push([X(trace.t / W), Y(trace.pix[trace.t * K + yb])]);
+    const v = trace.pix[t * K + yb], px = X(t / W), py = Y(v);
+    const r = ((t - 1) / W) | 0, c = (t - 1) % W;   // t pixels drawn: the last one is t - 1
+    const text = sv("text", { class: "pc-cr-tiptext" },
+      sv("tspan", { class: "pc-cr-tipdigit" }, `digit ${yb}`),
+      sv("tspan", { dx: "6" }, `p = ${v.toFixed(2)}`),
+      sv("tspan", { dx: "6", class: "pc-cr-tipmuted" }, t === 0 ? "before any pixel" : `after pixel (${r}, ${c})`));
+    const box = sv("rect", { class: "pc-cr-tipbox", rx: "4" });
+    hoverG.append(polyline(pts, "pc-cr-hover-line"), sv("circle", { cx: px, cy: py, r: 4, class: "pc-cr-hover-dot" }), box, text);
+    liveSvg.append(hoverG);
+    const bb = text.getBBox(), pad = 5, w = bb.width + 2 * pad, hgt = bb.height + 2 * pad;
+    let tx = px + 10, ty = py - hgt - 8;
+    if (tx + w > CH.w) tx = px - 10 - w;
+    if (ty < 0) ty = py + 10;
+    text.setAttribute("x", tx + pad);
+    text.setAttribute("y", ty + pad - bb.y);
+    box.setAttribute("x", tx); box.setAttribute("y", ty);
+    box.setAttribute("width", w); box.setAttribute("height", hgt);
+  }
+  liveSvg.addEventListener("pointermove", (e) => {
+    const m = liveSvg.getScreenCTM();
+    if (!m) return;
+    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(m.inverse());
+    hover = { x: p.x, y: p.y };
+    drawHover();
+  });
+  liveSvg.addEventListener("pointerleave", () => { hover = null; drawHover(); });
   function busy(b) { sampleBtn.disabled = b; stopBtn.disabled = !b; }
   function stop() {
     if (st.job) st.job.stop();
@@ -2264,7 +2314,7 @@ function commitRowTab(root, source) {
       h("div", { class: "pc-right" },
         h("div", { class: "pc-label" }, "the model's belief p(y | pixels so far)"), bars.el, leadText,
         h("div", { class: "pc-row pc-gap" }, sampleBtn, stopBtn, speedSeg.el))),
-    h("div", { class: "pc-label pc-gap" }, "p(y | pixels so far) for each class, against rows drawn"), liveSvg,
+    h("div", { class: "pc-label pc-gap" }, "p(y | pixels so far) for each class, against rows drawn (hover a curve to see its digit)"), liveSvg,
     h("p", { class: "pc-muted pc-small pc-explain" },
       "The digit is sampled with no class. The bars are the same network's own answer to \"which digit is this?\": run with each " +
       "of the ten class labels, it scores the pixels drawn so far, and p(y | x<ᵢ) ∝ p(x<ᵢ | y) with a uniform prior. " +
