@@ -86,7 +86,7 @@
     <li><i>Results</i>: A<sub>r</sub> over 50 test digits, and the r* of each. The class locks in around rows 12–16, about half
       way down the strokes. The model's own posterior (blue) agrees and gets there about 4 rows earlier. Switch to
       <i>model's own samples</i>: they lock in later.</li>
-    <li><b>Masked convolution</b> (extra). With <i>PixelCNN</i> and <i>Training</i> selected, the true digit goes in and one
+    <li class="extra" hidden><b>Masked convolution</b> (extra). With <i>PixelCNN</i> and <i>Training</i> selected, the true digit goes in and one
       pass gives p(x<sub>i</sub> | x<sub>&lt;i</sub>, y) for all 784 pixels at once. The masks keep each output from
       seeing its own pixel or later ones. Hover the output to move x<sub>i</sub> and drag the layers slider: the
       receptive field grows along a diagonal, and the red wedge above and to the right of it never joins, however
@@ -94,16 +94,16 @@
       x<sub>i</sub>'s does not move, to the last bit. Switch to <i>Gated PixelCNN</i>: the vertical stack covers
       everything above, the horizontal stack covers the row to the left, and the red is gone. Then choose
       <i>Generation</i>: without a true digit, each pass yields one pixel, which is fed back as input for the next.</li>
-    <li><b>No leak</b> (extra). The vertical stack's kernel covers the current row, so its feature at (r, c) depends on
+    <li class="extra" hidden><b>No leak</b> (extra). The vertical stack's kernel covers the current row, so its feature at (r, c) depends on
       x<sub>i</sub> and the pixels right of it (middle grid, red). The horizontal stack never reads that feature:
       <code>shift_down</code> hands it the one from the row above (left grid), which depends on earlier rows only.
       Switch <i>shift_down off</i> and x<sub>i</sub>'s field takes in x<sub>i</sub> itself. The table runs the trained
       weights both ways. Flip x<sub>i</sub> and its output moves by exactly 0 with the shift, and a lot without it.</li>
-    <li><b>Inpainting</b> (extra). Keep the top half of a test digit and complete it, a few times. The completions vary
+    <li class="extra" hidden><b>Inpainting</b> (extra). Keep the top half of a test digit and complete it, a few times. The completions vary
       but continue the strokes. Try conditioning on another class to see how far the model will bend the top half.
       Then switch to <i>keep bottom half</i>. The top now comes first in raster order, so it is generated
       without any knowledge of the bottom, and the halves rarely fit. The −log p of the kept half shows it.</li>
-    <li><b>Kernels in code</b> (extra). This tab shows each layer's tensors as the PyTorch code defines them, with the trained
+    <li class="extra" hidden><b>Kernels in code</b> (extra). This tab shows each layer's tensors as the PyTorch code defines them, with the trained
       values. In the Gated PixelCNN, the vertical kernel (4×7 in layer 1) covers the current row too, which is why
       it is shifted down one row before it reaches the horizontal stack. The horizontal kernel (1×3) is cropped by a
       negative padding so it stops just left of x<sub>i</sub>. The original PixelCNN keeps full square kernels and
@@ -119,7 +119,9 @@
   import { mount, urlSource } from "./pixelcnn_demo.js";
   const el = document.getElementById("demo");
   const tab = new URLSearchParams(location.search).get("tab") || "sample";
-  mount(el, urlSource("./bundle/"), { tab }).catch((err) => {
+  // the extras' notes follow the demo's Show more / Show less button
+  const onShowMore = (v) => document.querySelectorAll("li.extra").forEach((li) => { li.hidden = !v; });
+  mount(el, urlSource("./bundle/"), { tab, onShowMore }).catch((err) => {
     el.textContent = "Could not start the demo: " + err.message;
   });
 </script>

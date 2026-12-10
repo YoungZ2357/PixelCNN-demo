@@ -2948,7 +2948,8 @@ function kernelsTab(root) {
 // ------------------------------------------------------------------ mount
 /**
  * Render the demo into `el`. source: urlSource(...) or the widget's traitlet source.
- * opts.tab: "sample" | "spot" | "commit" | "blind" | "shift" | "inpaint" | "kernels" (default "sample"). Returns {setTab, destroy, tabs}.
+ * opts.tab: "sample" | "spot" | "commit" | "blind" | "shift" | "inpaint" | "kernels" (default "sample").
+ * opts.onShowMore(shown): called when the extra tabs are shown or hidden, and once at start. Returns {setTab, destroy, tabs}.
  */
 export async function mount(el, source, opts = {}) {
   el.replaceChildren();
@@ -2973,6 +2974,7 @@ export async function mount(el, source, opts = {}) {
     moreBtn.textContent = v ? "Show less" : "Show more";
     moreBtn.setAttribute("aria-expanded", String(v));
     if (!v && current && tabDefs.findIndex(([id]) => id === current) >= TALK_TABS) setTab(tabDefs[0][0]);
+    if (opts.onShowMore) opts.onShowMore(v);
   }
   const bar = h("div", { class: "pc-tabs", role: "tablist" }, ...tabBtns, moreBtn);
   const info = h("div", { class: "pc-info pc-muted" }, "Loading model…");
