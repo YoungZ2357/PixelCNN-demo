@@ -70,7 +70,7 @@ if (fx.masked) {
 }
 
 {
-  // tab 3: the same trained weights without shift_down
+  // the no-leak tab: the same trained weights without shift_down
   const f = fx.noshift, t = f.r * 28 + f.c, x = Float32Array.from(f.x), xf = Float32Array.from(f.x);
   xf[t] = 1 - xf[t];
   const off = gatedForward(net, x, f.y, { shift: false }), on = gatedForward(net, x, f.y, { shift: true });
@@ -104,7 +104,7 @@ for (const f of fx.receptive) {
 }
 for (const [k, d] of Object.entries(byKind)) check(d === 0, `receptive fields, ${k}: ${d} cells differ from torch gradients`);
 
-// tab 2, footprint vs reach: one layer's footprint composed L times is the PixelCNN's field,
+// the blind-spot tab, footprint vs reach: one layer's footprint composed L times is the PixelCNN's field,
 // cell for cell. For the Gated PixelCNN it predicts the same wedge: in the rows the PixelCNN's
 // field spans, it reaches no earlier pixel the PixelCNN misses, while the real (torch) field does.
 {
@@ -132,7 +132,7 @@ for (const [k, d] of Object.entries(byKind)) check(d === 0, `receptive fields, $
         `footprint composed: Gated, in the PixelCNN's blind spot ${compWedge} cells composed vs ${realWedge} real (torch)`);
 }
 
-// tab 2 draws hopPaths(): its per-pixel depth must reproduce receptiveField() at every depth, and
+// the blind-spot tab draws hopPaths(): its per-pixel depth must reproduce receptiveField() at every depth, and
 // every path must run from the output, one layer per hop, to the pixel
 for (const kind of ["original", "gated"]) {
   let diff = 0, badPaths = 0;
@@ -150,7 +150,7 @@ for (const kind of ["original", "gated"]) {
   check(diff === 0 && badPaths === 0, `hop paths, ${kind}: ${diff} cells differ from receptiveField(), ${badPaths} bad paths`);
 }
 
-// tab 2's unrolled view runs the graph forward from one pixel: x[q] reaches the output at (r, c)
+// the blind-spot tab's unrolled view runs the graph forward from one pixel: x[q] reaches the output at (r, c)
 // after L layers exactly when q is in receptiveField(L) of (r, c)
 for (const kind of ["original", "gated"]) {
   let diff = 0;

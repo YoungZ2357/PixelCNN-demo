@@ -262,3 +262,52 @@
 .pc-bs-fprow { margin-bottom: 14px; }
 .pc-bs-fpsvg { max-width: 760px; }
 .pc-accent-fg { color: var(--pc-accent); }
+
+/* commit row: when is the class decided? */
+.pc-cr-bars { display: flex; flex-direction: column; gap: 3px; max-width: 340px; margin-top: 4px; }
+.pc-cr-barrow { display: grid; grid-template-columns: 14px 1fr 38px; align-items: center; gap: 8px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.pc-cr-cls { font-weight: 600; text-align: right; }
+.pc-cr-track { height: 12px; border-radius: 3px; background: var(--pc-surface); border: 1px solid var(--pc-border); overflow: hidden; }
+.pc-cr-fill { height: 100%; width: 0; background: var(--pc-muted-fg); opacity: 0.55; }
+.pc-cr-val { color: var(--pc-muted-fg); text-align: right; font-size: 12px; }
+.pc-cr-hi .pc-cr-fill { background: var(--pc-accent); opacity: 1; }
+.pc-cr-hi .pc-cr-cls, .pc-cr-hi .pc-cr-val { color: var(--pc-accent); font-weight: 700; }
+.pc-cr-lead { margin-top: 10px; font-weight: 600; min-height: 3em; max-width: 340px; }
+
+.pc-cr-chart { display: block; width: 100%; max-width: 640px; height: auto; margin-top: 4px; }
+.pc-cr-axis text { font-size: 10.5px; fill: var(--pc-muted-fg); font-variant-numeric: tabular-nums; }
+.pc-cr-grid { stroke: var(--pc-border); stroke-width: 1; }
+.pc-cr-tau { stroke: var(--pc-fg); stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.6; }
+.pc-cr-axis .pc-cr-taulabel { fill: var(--pc-fg); }
+.pc-cr-other { fill: none; stroke: var(--pc-muted-fg); stroke-width: 1.2; opacity: 0.45; }
+.pc-cr-lead-line { fill: none; stroke: var(--pc-accent); stroke-width: 2.4; stroke-linejoin: round; }
+.pc-cr-post-line { fill: none; stroke: var(--pc-rf); stroke-width: 2; stroke-dasharray: 5 3; stroke-linejoin: round; }
+.pc-cr-seedline { fill: none; stroke: var(--pc-accent); stroke-width: 1; opacity: 0.13; }
+.pc-cr-band { fill: var(--pc-accent); opacity: 0.22; stroke: none; }
+.pc-cr-post-band { fill: var(--pc-rf); opacity: 0.16; stroke: none; }
+.pc-cr-endlabel { font-size: 11px; fill: var(--pc-muted-fg); font-weight: 600; }
+.pc-cr-endlabel.pc-cr-hi { fill: var(--pc-accent); font-size: 12px; }
+.pc-cr-rstar { stroke: var(--pc-accent); stroke-width: 1.6; stroke-dasharray: 3 2; }
+.pc-cr-rstar-post { stroke: var(--pc-rf); stroke-width: 1.6; stroke-dasharray: 3 2; }
+.pc-cr-rstarlabel { font-size: 11px; fill: var(--pc-accent); font-weight: 700; }
+.pc-cr-now { stroke: var(--pc-fg); stroke-width: 1; opacity: 0.35; }
+.pc-cr-dot { fill: var(--pc-accent); }
+.pc-cr-dot-on { stroke: var(--pc-bg); stroke-width: 1.5; }
+.pc-cr-hbar { fill: var(--pc-accent); }
+.pc-cr-hbar-post { fill: var(--pc-rf); opacity: 0.8; }
+
+.pc-cr-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.pc-cr-step { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; border: 1px solid var(--pc-border); border-radius: 8px; background: var(--pc-surface); font-size: 12.5px; line-height: 1.4; }
+.pc-cr-step b { flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--pc-accent); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; }
+.pc-cr-exbtn { padding: 2px; border: 2px solid transparent; border-radius: 6px; background: none; cursor: pointer; line-height: 0; }
+.pc-cr-exbtn.pc-on { border-color: var(--pc-accent); }
+.pc-cr-exbtn:focus-visible { outline: 2px solid var(--pc-accent); outline-offset: 1px; }
+.pc-cr-exthumb { width: 44px; height: 44px; image-rendering: pixelated; border-radius: 3px; display: block; }
+.pc-cr-exp { display: grid; grid-template-columns: 150px 1fr 220px; gap: 18px; align-items: start; }
+.pc-cr-big { width: 150px; height: 150px; image-rendering: pixelated; border-radius: 6px; border: 1px solid var(--pc-border); display: block; }
+.pc-cr-comps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 4px; max-width: 300px; }
+.pc-cr-small { width: 100%; aspect-ratio: 1; image-rendering: pixelated; border-radius: 3px; border: 1px solid var(--pc-border); display: block; }
+@media (max-width: 720px) {
+  .pc-cr-steps { grid-template-columns: 1fr 1fr; }
+  .pc-cr-exp { grid-template-columns: 1fr; }
+}

@@ -10,14 +10,14 @@
    random weights, for both the original PixelCNN and the gated one.
 4. with a MaskedPixelCNN run: its logits and sampling, as in 1 and 2, and the blind spot: flipping
    every pixel in the blind spot of a target pixel leaves that pixel's logit unchanged, in PyTorch
-   and, bit for bit, in JS (tab 1 relies on that).
-5. kernels: the kernels tab 6 shows (kernelSlice) equal PyTorch's weight tensors exactly,
+   and, bit for bit, in JS (the masked-convolution tab relies on that).
+5. kernels: the kernels tab shows (kernelSlice) equal PyTorch's weight tensors exactly,
    W[o, ci] of every spatial conv for a few (o, ci), and weight * mask for the masked convs.
-6. hop paths: the per-pixel depths tab 2 draws (hopPaths) reproduce receptiveField() at every depth.
+6. hop paths: the per-pixel depths the blind-spot tab draws (hopPaths) reproduce receptiveField() at every depth.
    Run forward from one pixel (forwardReach), the same graph reaches xᵢ exactly when it should.
-7. footprint vs reach (tab 2): one layer's footprint composed L times equals the PixelCNN's field,
+7. footprint vs reach (the blind-spot tab): one layer's footprint composed L times equals the PixelCNN's field,
    and for the Gated PixelCNN predicts the same blind spot, which its real field fills.
-8. no shift (tab 3): with shift_down removed from model.py, the trained model's logits match JS
+8. no shift (the no-leak tab): with shift_down removed from model.py, the trained model's logits match JS
    gatedForward(shift: false), its receptive fields match backwardCone("gated-noshift"), and
    flipping xᵢ itself moves its own logit, while with the shift it does not move at all.
 """
@@ -82,7 +82,7 @@ def arch_field(config, r, c, n=28, noshift=False):
 
 
 def noshift_fixtures(model, img, y):
-    """Tab 3: logits without shift_down, before and after flipping x at BLIND_TARGET itself."""
+    """The no-leak tab: logits without shift_down, before and after flipping x at BLIND_TARGET itself."""
     r, c = BLIND_TARGET
     t = r * 28 + c
     flipped = img.clone()

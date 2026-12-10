@@ -1,5 +1,5 @@
-// Gated PixelCNN demo: masked convolution, how the blind spot forms, why the vertical stack does
-// not leak, class-conditional sampling, inpainting and the kernels as the code builds them.
+// Gated PixelCNN demo: sampling, how the blind spot forms, when an unconditional sample commits to a class,
+// masked convolution, why the vertical stack does not leak, inpainting and the kernels as the code builds them.
 //
 // One file, no build step, used two ways:
 //   - notebook:    anywidget default export (data arrives through traitlets)
@@ -293,7 +293,7 @@ export function* sampler(net, { y, temperature = 1, rand = Math.random, x0 = nul
 
 /**
  * Full forward pass of the Gated PixelCNN over a known image, layer by layer (not incremental), with
- * shift_down switchable: shift = false is the ablation of tab 3, the trained weights with h reading
+ * shift_down switchable: shift = false is the ablation of the No leak tab, the trained weights with h reading
  * the vertical stack at its own row instead of the row above. Only rows < `rows` are computed
  * (row r never depends on later rows, with or without the shift). A generator: one yield per
  * layer, returns the logits (NaN in rows not computed). gatedForward() runs it to the end.
@@ -411,7 +411,7 @@ export function layerFootprint(kind, first, k = 3) {
  * The receptive field one would predict from the footprint alone: apply layerFootprint() once
  * per layer, as if the network had a single feature map (a Minkowski sum). For the PixelCNN this
  * is exactly receptiveField(); for the Gated PixelCNN it is not, because the vertical stack also
- * reads its own row to both sides, a hop that never shows in the footprint (tab 2).
+ * reads its own row to both sides, a hop that never shows in the footprint (Blind spot tab).
  */
 export function composeFootprints(kind, layers, h, w, r0, c0, k = 3, kFirst = k) {
   let cur = new Uint8Array(h * w);
@@ -432,7 +432,7 @@ export function composeFootprints(kind, layers, h, w, r0, c0, k = 3, kFirst = k)
 }
 
 /** The inputs one node reads in layer l: [di, dj, stream below] (see hopPaths). kind
- *  "gated-noshift" is the Gated PixelCNN without shift_down (tab 3): h reads v at its own row. */
+ *  "gated-noshift" is the Gated PixelCNN without shift_down (No leak tab): h reads v at its own row. */
 function hopMoves(kind, l, s, k, kFirst) {
   const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
   const kk = l === 1 ? kFirst : k, r = kk >> 1, out = [], below = l === 1 ? "x" : null;
@@ -678,7 +678,7 @@ const RATE = { slow: 160, normal: 640, instant: Infinity };  // pixels per secon
 
 /**
  * Drive a sampler generator from requestAnimationFrame, paced by elapsed time (not frame count,
- * so a throttled tab finishes on time too). onStep(step) after each frame, onDone(lastStep) at
+ * so a throttled tab finishes on time too). speed() returns a key of RATE or pixels per second. onStep(step) after each frame, onDone(lastStep) at
  * the end. Returns {stop()}.
  */
 function animate(gen, speed, onStep, onDone) {
@@ -686,7 +686,7 @@ function animate(gen, speed, onStep, onDone) {
   const frame = () => {
     raf = 0;
     if (stopped) return;
-    const t0 = performance.now(), rate = RATE[speed()];
+    const v = speed(), t0 = performance.now(), rate = typeof v === "number" ? v : RATE[v];
     budget += rate === Infinity ? Infinity : ((t0 - tPrev) / 1000) * rate;
     tPrev = t0;
     while (budget >= 1) {
@@ -707,7 +707,7 @@ function animate(gen, speed, onStep, onDone) {
 const fmt = (v, d = 1) => (v == null || !isFinite(v) ? "–" : v.toFixed(d));
 const classLabel = (y, net) => (y === net.nullClass ? "none" : String(y));
 
-// ------------------------------------------------------------------ tab 1: masked convolution
+// ------------------------------------------------------------------ masked convolution
 // One test digit through PixelCNN (one masked stack) and Gated PixelCNN (vertical + horizontal
 // stacks), in training (the true digit in, all 784 conditionals from one pass) and in generation
 // (one pass per pixel, each sample fed back in). The receptive field and the kernels are drawn
@@ -1260,7 +1260,7 @@ function maskedConvTab(root) {
   };
 }
 
-// ------------------------------------------------------------------ tab 2: blind spot, step by step
+// ------------------------------------------------------------------ blind spot, step by step
 // How the blind spot forms, hop by hop: every layer moves information one kernel tap. The numbers
 // are each pixel's fewest layers to reach xᵢ (hopPaths, checked against receptiveField and the
 // PyTorch gradients); hovering a pixel draws one shortest path, in both architectures at once.
@@ -1712,9 +1712,9 @@ function blindSpotTab(root) {
       "a 45° staircase and the hatched pixels above-right of it are never reached, at any depth. The Gated PixelCNN gives " +
       "the vertical stack a kernel that covers its own row to both sides; that would see the future if it fed xᵢ directly, so " +
       "it is shifted down one row first. With sideways hops allowed above xᵢ, every earlier pixel gets a number. " +
-      "Why that sideways hop does not let xᵢ see its own future: tab 3. " +
+      "Why that sideways hop does not let xᵢ see its own future: the No leak tab. " +
       "Hover a pixel to see one shortest path in both models (click to pin). 3×3 kernels throughout for clarity; the trained " +
-      "models' 7×7 first layer (tab 6) reaches further per layer but leaves the same wedge.";
+      "models' 7×7 first layer (Kernels in code tab) reaches further per layer but leaves the same wedge.";
   }
   function stop() { st.playing = false; clearTimeout(timer); playBtn.textContent = "Play 1 → 12"; }
   function play() {
@@ -1742,7 +1742,7 @@ function blindSpotTab(root) {
   return { el, redraw: draw, stop };
 }
 
-// ------------------------------------------------------------------ tab 3: why the vertical stack does not leak
+// ------------------------------------------------------------------ no leak: why the vertical stack does not leak
 // The vertical stack sees its own row on both sides, so its features at row r depend on xᵢ and
 // later pixels. The horizontal stack reads it only after shift_down, from row r − 1. Three
 // grids (backwardCone, real kernel sizes) show what each part depends on. The trained weights,
@@ -1958,7 +1958,7 @@ function noLeakTab(root) {
   };
 }
 
-// ------------------------------------------------------------------ tab 4: sampling
+// ------------------------------------------------------------------ sampling
 function samplingTab(root, net) {
   const st = { y: 7, temperature: 1, speed: "normal", job: null };
   const canvas = imageCanvas();
@@ -2047,7 +2047,405 @@ function samplingTab(root, net) {
   return { el: wrap, stop, start, setClass(y) { st.y = y; classSeg.set(y); } };
 }
 
-// ------------------------------------------------------------------ tab 5: inpainting
+// ------------------------------------------------------------------ commit row: when is the class decided?
+// Three views. "One sample": the model draws a digit with no class while its own posterior
+// p(y | pixels so far) is tracked live. "The experiment" and "Results" replay the commit-row runs of
+// experiments/commit_row (export_demo.py → bundle/commit_row/<set>.json): freeze the top r rows of a
+// seed, let the unconditional model finish it N times, and classify the completions with a CNN.
+
+/**
+ * Unconditional sampling that also tracks the model's own class posterior. The null-class state
+ * draws each pixel and the ten class-conditional states score it, so after pixel t
+ * p(y | x≤t) ∝ p(x≤t | y) with a uniform prior, as in experiments/commit_row/posterior.py.
+ * One yield per pixel: {r, c, pos, p, val, x, post}. states: K + 1 reusable net.newState()s.
+ */
+export function* posteriorSampler(net, { temperature = 1, rand = Math.random, states = null } = {}) {
+  const K = net.nullClass;
+  const sts = states || Array.from({ length: K + 1 }, (_, y) => net.newState(y));
+  sts.forEach((s, y) => { s.y = y; });
+  const drawer = sts[K], logp = new Float64Array(K), post = new Float64Array(K);
+  for (let r = 0; r < H; r++) {
+    for (let c = 0; c < W; c++) {
+      const pos = r * W + c, p = sigmoid(net.stepH(drawer, r, c) / temperature);
+      const val = rand() < p ? 1 : 0;
+      drawer.x[pos] = val;
+      let m = -Infinity;
+      for (let y = 0; y < K; y++) {
+        logp[y] -= bernNll(net.stepH(sts[y], r, c), val);
+        sts[y].x[pos] = val;
+        if (logp[y] > m) m = logp[y];
+      }
+      let z = 0;
+      for (let y = 0; y < K; y++) z += (post[y] = Math.exp(logp[y] - m));
+      for (let y = 0; y < K; y++) post[y] /= z;
+      yield { r, c, pos, p, val, x: drawer.x, post };
+    }
+    for (const s of sts) net.finishRow(s, r);
+  }
+}
+
+/** Smallest index r with curve[r'] >= tau for every r' >= r (the experiment's r*); -1 if none. */
+export function commitIndex(curve, tau) {
+  let i = curve.length;
+  while (i > 0 && curve[i - 1] >= tau) i--;
+  return i === curve.length ? -1 : i;
+}
+
+function unpackBits(s) {
+  const b = Uint8Array.from(atob(s), (ch) => ch.charCodeAt(0)), x = new Uint8Array(N);
+  for (let i = 0; i < N; i++) x[i] = (b[i >> 3] >> (7 - (i & 7))) & 1;
+  return x;
+}
+
+const median = (a) => {
+  if (!a.length) return NaN;
+  const s = [...a].sort((p, q) => p - q), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+
+/** Small image canvas: rows above split (= r) are the frozen prefix, tinted, below a dashed line.
+ *  hideRest dims the rows below the line (what the model is not shown). */
+function frozenImage(x, split, accent, cls = "pc-cr-small", hideRest = false) {
+  const c = h("canvas", { class: cls, width: W * 4, height: H * 4 });
+  const ctx = c.getContext("2d");
+  for (let pos = 0; pos < N; pos++) {
+    ctx.fillStyle = x[pos] ? PX_ON : PX_OFF;
+    ctx.fillRect((pos % W) * 4, ((pos / W) | 0) * 4, 4, 4);
+  }
+  if (hideRest && split < H) {
+    ctx.fillStyle = "rgba(58, 66, 80, 0.85)";
+    ctx.fillRect(0, split * 4, W * 4, (H - split) * 4);
+  }
+  if (split > 0 && split < H) {
+    ctx.fillStyle = "rgba(232, 89, 12, 0.16)";
+    ctx.fillRect(0, 0, W * 4, split * 4);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 3]);
+    ctx.beginPath(); ctx.moveTo(0, split * 4); ctx.lineTo(W * 4, split * 4); ctx.stroke();
+  }
+  return c;
+}
+
+/** Ten horizontal bars, one per class. Returns {el, set(values, hi)}; hi = index drawn in the accent. */
+function classBars(K = 10) {
+  const fills = [], vals = [], rows = [];
+  for (let y = 0; y < K; y++) {
+    fills.push(h("div", { class: "pc-cr-fill" }));
+    vals.push(h("span", { class: "pc-cr-val" }, "–"));
+    rows.push(h("div", { class: "pc-cr-barrow" }, h("span", { class: "pc-cr-cls" }, String(y)),
+                h("div", { class: "pc-cr-track" }, fills[y]), vals[y]));
+  }
+  return {
+    el: h("div", { class: "pc-cr-bars" }, ...rows),
+    set(v, hi = -1) {
+      for (let y = 0; y < K; y++) {
+        fills[y].style.width = `${(Math.max(0, Math.min(1, v[y])) * 100).toFixed(1)}%`;
+        vals[y].textContent = v[y].toFixed(2);
+        rows[y].classList.toggle("pc-cr-hi", y === hi);
+      }
+    },
+  };
+}
+
+const CH = { w: 440, h: 180, l: 30, r: 44, t: 8, b: 30 };
+/** Clear `svg` and draw axes for rows 0..28 on x and 0..yMax on y. Returns {X, Y}. */
+function crAxes(svg, { yMax = 1, yTicks = [0, 0.5, 1], tau = null, xLabel = "rows given (r)" } = {}) {
+  svg.replaceChildren();
+  const X = (v) => CH.l + (v / H) * (CH.w - CH.l - CH.r);
+  const Y = (v) => CH.h - CH.b - (v / yMax) * (CH.h - CH.t - CH.b);
+  const g = sv("g", { class: "pc-cr-axis" });
+  for (const v of yTicks) {
+    g.append(sv("line", { x1: X(0), x2: X(H), y1: Y(v), y2: Y(v), class: "pc-cr-grid" }),
+             sv("text", { x: CH.l - 5, y: Y(v) + 4, "text-anchor": "end" }, String(v)));
+  }
+  for (let v = 0; v <= H; v += 4) g.append(sv("text", { x: X(v), y: CH.h - CH.b + 14, "text-anchor": "middle" }, String(v)));
+  g.append(sv("text", { x: (CH.l + CH.w - CH.r) / 2, y: CH.h - 2, "text-anchor": "middle" }, xLabel));
+  if (tau != null) {
+    g.append(sv("line", { x1: X(0), x2: X(H), y1: Y(tau), y2: Y(tau), class: "pc-cr-tau" }),
+             sv("text", { x: X(H) + 4, y: Y(tau) + 4, class: "pc-cr-taulabel" }, `τ = ${tau}`));
+  }
+  svg.append(g);
+  return { X, Y };
+}
+const polyline = (pts, cls) => sv("polyline", { class: cls, points: pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ") });
+const crSvg = (label) => sv("svg", { class: "pc-cr-chart", viewBox: `0 0 ${CH.w} ${CH.h}`, role: "img", "aria-label": label });
+
+const Ar = () => h("span", {}, "A", h("sub", {}, "r"));
+
+function commitRowTab(root, source) {
+  const TAU = 0.9, K = 10;
+  const st = { view: "live", set: "test", ex: 0, ri: 2, speed: "fast", job: null, play: 0, net: null, states: null };
+  const data = {};   // set -> parsed demo.json, or an Error
+  const accent = () => cssVar(root, "--pc-accent", "#e8590c");
+
+  // ---------------------------------------------------------------- view 1: one sample, live
+  const canvas = imageCanvas();
+  const bars = classBars(K);
+  const liveSvg = crSvg("model's belief in each class against rows drawn");
+  const pixelText = h("span", { class: "pc-muted" }, "pixel –");
+  const leadText = h("div", { class: "pc-cr-lead" }, "Press Sample.");
+  const sampleBtn = h("button", { type: "button", class: "pc-btn pc-primary", onclick: () => start() }, "Sample");
+  const stopBtn = h("button", { type: "button", class: "pc-btn", disabled: true, onclick: () => stop() }, "Stop");
+  const speedSeg = seg([["slow", "slow"], ["fast", "fast"]], st.speed, (v) => { st.speed = v; });
+  const history = historyStrip(8);
+  let trace = null;   // {rows: [[K]] posterior after r full rows, pix: Float32Array((N + 1) * K), t}
+
+  function drawLive(x, cursor, done) {
+    const xx = Float32Array.from(x);
+    if (!done) for (let q = cursor + 1; q < N; q++) xx[q] = -1;
+    const rows = trace.rows, final = rows[rows.length - 1];
+    const lead = final.indexOf(Math.max(...final));
+    const rStar = done ? commitIndex(rows.map((p) => p[lead]), TAU) : -1;
+    paintImage(canvas, xx, { cursor: done ? null : cursor, accent: accent(), split: rStar > 0 ? rStar : null });
+    const cur = trace.pix.subarray(trace.t * K, trace.t * K + K);
+    let best = 0;
+    for (let y = 1; y < K; y++) if (cur[y] > cur[best]) best = y;
+    bars.set(cur, best);
+    pixelText.textContent = done ? "done: 784 pixels" : `pixel (${(cursor / W) | 0}, ${cursor % W})`;
+    if (!done) leadText.textContent = `Leading: ${best} with p = ${cur[best].toFixed(2)}`;
+    else if (rStar < 0) leadText.textContent = `Finished as ${lead}, p = ${final[lead].toFixed(2)}: never reached ${TAU}. An ambiguous digit.`;
+    else leadText.textContent = `Decided at row ${rStar}: from then on p(${lead}) ≥ ${TAU}, ${H - rStar} rows before the end.`;
+    // chart: ten curves over pixels, x in rows
+    const { X, Y } = crAxes(liveSvg, { tau: TAU, xLabel: "rows drawn" });
+    const step = 4;
+    for (let y = 0; y < K; y++) {
+      const pts = [];
+      for (let t = 0; t <= trace.t; t += step) pts.push([X(t / W), Y(trace.pix[t * K + y])]);
+      if (trace.t % step) pts.push([X(trace.t / W), Y(trace.pix[trace.t * K + y])]);
+      const line = polyline(pts, y === best ? "pc-cr-lead-line" : "pc-cr-other");
+      liveSvg.append(line);
+      if (y === best || cur[y] > 0.15) {
+        liveSvg.append(sv("text", { x: X(trace.t / W) + 4, y: Y(cur[y]) + 4, class: y === best ? "pc-cr-endlabel pc-cr-hi" : "pc-cr-endlabel" }, String(y)));
+      }
+    }
+    if (rStar > 0) {
+      liveSvg.append(sv("line", { x1: X(rStar), x2: X(rStar), y1: Y(0), y2: Y(1), class: "pc-cr-rstar" }),
+                     sv("text", { x: X(rStar) + 3, y: Y(0.06), class: "pc-cr-rstarlabel" }, `r* = ${rStar}`));
+    }
+    return { lead, rStar };
+  }
+  function busy(b) { sampleBtn.disabled = b; stopBtn.disabled = !b; }
+  function stop() {
+    if (st.job) st.job.stop();
+    st.job = null;
+    if (st.play) { clearInterval(st.play); st.play = 0; playBtn.textContent = "Play r"; }
+    busy(false);
+  }
+  function start() {
+    if (!st.net) return;
+    stop();
+    st.states ||= Array.from({ length: K + 1 }, (_, y) => st.net.newState(y));
+    trace = { rows: [new Array(K).fill(1 / K)], pix: new Float32Array((N + 1) * K), t: 0 };
+    trace.pix.fill(1 / K, 0, K);
+    const gen = posteriorSampler(st.net, { states: st.states });
+    const wrapped = (function* () {
+      for (const s of gen) {
+        trace.t = s.pos + 1;
+        trace.pix.set(s.post, trace.t * K);
+        if (s.c === W - 1) trace.rows.push(Array.from(s.post));
+        yield s;
+      }
+    })();
+    busy(true);
+    st.job = animate(wrapped, () => (st.speed === "slow" ? 50 : Infinity), (s) => drawLive(s.x, s.pos, false), (s) => {
+      const { lead, rStar } = drawLive(s.x, s.pos, true);
+      history.push(s.x, rStar < 0 ? `${lead}?` : `${lead} @ ${rStar}`,
+                   rStar < 0 ? `finished as ${lead}, never ≥ ${TAU}` : `decided ${lead} at row ${rStar}`);
+      st.job = null;
+      busy(false);
+    });
+  }
+
+  const liveView = h("div", {},
+    h("div", { class: "pc-main" },
+      h("div", { class: "pc-left" }, canvas,
+        h("div", { class: "pc-row pc-gap-sm" }, h("span", { class: "pc-label" }, "class y = none (unconditional)"), pixelText)),
+      h("div", { class: "pc-right" },
+        h("div", { class: "pc-label" }, "the model's belief p(y | pixels so far)"), bars.el, leadText,
+        h("div", { class: "pc-row pc-gap" }, sampleBtn, stopBtn, speedSeg.el))),
+    h("div", { class: "pc-label pc-gap" }, "p(y | pixels so far) for each class, against rows drawn"), liveSvg,
+    h("p", { class: "pc-muted pc-small pc-explain" },
+      "The digit is sampled with no class. The bars are the same network's own answer to \"which digit is this?\": run with each " +
+      "of the ten class labels, it scores the pixels drawn so far, and p(y | x<ᵢ) ∝ p(x<ᵢ | y) with a uniform prior. " +
+      "The class models only score; they never draw. r* is the first row after which the final class stays at or above τ = 0.9. " +
+      "Eleven networks run per pixel, so a digit takes about 10 s."),
+    h("div", { class: "pc-label pc-gap" }, "recent samples (class @ r*)"), history.el);
+
+  // ---------------------------------------------------------------- view 2: the experiment, one seed
+  const setSeg = seg([["test", "MNIST test digits"], ["main", "model's own samples"]], st.set, (v) => { st.set = v; st.ex = 0; draw(); });
+  const exBox = h("div", { class: "pc-row" });
+  const rVal = h("span", { class: "pc-value" }, "");
+  const rSlider = h("input", { type: "range", min: "0", max: "14", step: "1", value: String(st.ri), class: "pc-slider",
+                               "aria-label": "rows given", oninput: () => { st.ri = +rSlider.value; draw(); } });
+  const playBtn = h("button", { type: "button", class: "pc-btn", onclick: () => togglePlay() }, "Play r");
+  const seedBox = h("div", { class: "pc-cr-seed" });
+  const compBox = h("div", { class: "pc-cr-comps" });
+  const histBars = classBars(K);
+  const expStats = h("div", { class: "pc-stats" });
+  const exSvg = crSvg("agreement and posterior against rows given, for this seed");
+
+  function togglePlay() {
+    if (st.play) { clearInterval(st.play); st.play = 0; playBtn.textContent = "Play r"; return; }
+    if (st.ri >= +rSlider.max) st.ri = 0;
+    playBtn.textContent = "Pause";
+    draw();
+    st.play = setInterval(() => {
+      if (st.ri >= +rSlider.max) { clearInterval(st.play); st.play = 0; playBtn.textContent = "Play r"; return; }
+      st.ri++;
+      draw();
+    }, 900);
+  }
+
+  function drawExperiment(d) {
+    const ex = d.examples[st.ex], rList = d.r_list, ri = Math.min(st.ri, rList.length - 1), r = rList[ri];
+    rSlider.max = String(rList.length - 1);
+    rSlider.value = String(ri);
+    rVal.textContent = `r = ${r} of 28`;
+    exBox.replaceChildren(...d.examples.map((e, i) => {
+      const b = h("button", { type: "button", class: "pc-cr-exbtn" + (i === st.ex ? " pc-on" : ""), title: `seed ${e.seed_index}, classifier says ${e.cstar}`,
+                              onclick: () => { st.ex = i; draw(); } }, frozenImage(unpackBits(e.seed), 0, accent(), "pc-cr-exthumb"));
+      return b;
+    }));
+    const seed = unpackBits(ex.seed), row = ex.rows[ri];
+    seedBox.replaceChildren(frozenImage(seed, r, accent(), "pc-cr-big", true),
+      h("div", { class: "pc-muted pc-small" }, `the model sees only the top ${r} rows. Classifier on the whole seed: c* = ${ex.cstar}`));
+    compBox.replaceChildren(...row.completions.map((s) => frozenImage(unpackBits(s), r, accent())));
+    histBars.set(row.p_r, ex.cstar);
+    const hits = Math.round(row.A * d.N);
+    expStats.replaceChildren(
+      h("div", {}, "A", h("sub", {}, "r"), " = ", h("b", {}, row.A.toFixed(2)), h("span", { class: "pc-muted" }, `  (${hits} of ${d.N} completions classified as ${ex.cstar})`)),
+      h("div", {}, "class entropy H", h("sub", {}, "r"), " = ", h("b", {}, row.H.toFixed(2)), h("span", { class: "pc-muted" }, " bits (3.32 = all ten equally likely)")),
+      h("div", {}, "r* = ", h("b", {}, ex.r_star < 0 ? "never" : String(ex.r_star)),
+        h("span", { class: "pc-muted" }, ex.r_star_post_grid != null ? `  (from the model's own posterior: ${ex.r_star_post_grid < 0 ? "never" : ex.r_star_post_grid})` : "")));
+    const { X, Y } = crAxes(exSvg, { tau: TAU });
+    if (ex.posterior_rows) exSvg.append(polyline(ex.posterior_rows.map((p, rr) => [X(rr), Y(p[ex.cstar])]), "pc-cr-post-line"));
+    exSvg.append(polyline(ex.rows.map((o) => [X(o.r), Y(o.A)]), "pc-cr-lead-line"));
+    for (const o of ex.rows) exSvg.append(sv("circle", { cx: X(o.r), cy: Y(o.A), r: o.r === r ? 4.5 : 2.5, class: o.r === r ? "pc-cr-dot pc-cr-dot-on" : "pc-cr-dot" }));
+    if (ex.r_star > 0) {
+      exSvg.append(sv("line", { x1: X(ex.r_star), x2: X(ex.r_star), y1: Y(0), y2: Y(1), class: "pc-cr-rstar" }),
+                   sv("text", { x: X(ex.r_star) + 3, y: Y(0.06), class: "pc-cr-rstarlabel" }, `r* = ${ex.r_star}`));
+    }
+    exSvg.append(sv("line", { x1: X(r), x2: X(r), y1: Y(0), y2: Y(1), class: "pc-cr-now" }));
+  }
+
+  const expView = h("div", {},
+    h("div", { class: "pc-cr-steps" },
+      ...[["1", "Take a seed digit and keep only its top r rows."],
+          ["2", "The model finishes the drawing 32 times, with no class given."],
+          ["3", "A CNN classifier (99.3% test accuracy) labels each completion."],
+          ["4", [Ar(), " = fraction labelled c*, the classifier's call on the whole seed. r* = smallest r from which ", Ar(), " stays ≥ 0.9."]]]
+        .map(([n, t]) => h("div", { class: "pc-cr-step" }, h("b", {}, n), h("span", {}, ...[t].flat())))),
+    h("div", { class: "pc-row pc-gap" }, h("span", { class: "pc-label" }, "seeds"), setSeg.el),
+    h("div", { class: "pc-row pc-gap-sm" }, h("span", { class: "pc-label" }, "seed"), exBox),
+    h("div", { class: "pc-row pc-gap-sm" }, h("span", { class: "pc-label" }, "rows given"), rVal, playBtn), rSlider,
+    h("div", { class: "pc-cr-exp pc-gap" },
+      seedBox,
+      h("div", {}, h("div", { class: "pc-label" }, "8 of the 32 completions"), compBox),
+      h("div", {}, h("div", { class: "pc-label" }, "classifier labels of all 32 completions"), histBars.el)),
+    h("div", { class: "pc-gap-sm" }, expStats),
+    h("div", { class: "pc-label pc-gap" }, "this seed: ", Ar(), " (orange) and the model's own posterior p(c* | top r rows) (blue, dashed)"), exSvg);
+
+  // ---------------------------------------------------------------- view 3: results over all seeds
+  const resSetSeg = seg([["test", "MNIST test digits"], ["main", "model's own samples"]], st.set, (v) => { st.set = v; st.ex = 0; draw(); });
+  const resSvg = crSvg("mean agreement against rows given, all seeds");
+  const histSvg = sv("svg", { class: "pc-cr-chart", viewBox: `0 0 ${CH.w} ${CH.h}`, role: "img", "aria-label": "distribution of r* over seeds" });
+  const resStats = h("div", { class: "pc-stats" });
+
+  function drawResults(d) {
+    const A = d.curves.A, g = A.groups.all, rList = d.r_list;
+    const { X, Y } = crAxes(resSvg, { tau: TAU });
+    for (const s of A.per_seed) resSvg.append(polyline(s.map((v, i) => [X(rList[i]), Y(v)]), "pc-cr-seedline"));
+    const band = (m) => sv("polygon", { class: m.cls, points: [...m.hi.map((v, i) => [X(m.x[i]), Y(v)]), ...m.lo.map((v, i) => [X(m.x[i]), Y(v)]).reverse()]
+      .map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ") });
+    const P = d.posterior;
+    if (P) {
+      resSvg.append(band({ hi: P.cstar_curve.hi, lo: P.cstar_curve.lo, x: P.rows, cls: "pc-cr-post-band" }),
+                    polyline(P.cstar_curve.mean.map((v, i) => [X(P.rows[i]), Y(v)]), "pc-cr-post-line"));
+    }
+    resSvg.append(band({ hi: g.hi, lo: g.lo, x: rList, cls: "pc-cr-band" }),
+                  polyline(g.mean.map((v, i) => [X(rList[i]), Y(v)]), "pc-cr-lead-line"));
+    // r* histogram, step 2, one bar per r_list value
+    const rs = d.seeds.map((s) => s.r_star), rsOk = rs.filter((v) => v >= 0);
+    const post = P ? P.r_star_post_grid : [], postOk = post.filter((v) => v >= 0);
+    const counts = rList.map((r) => rs.filter((v) => v === r).length);
+    const pc = rList.map((r) => post.filter((v) => v === r).length);
+    const yMax = Math.max(4, ...counts, ...pc);
+    const ticks = [0, Math.round(yMax / 2), yMax];
+    const hx = crAxes(histSvg, { yMax, yTicks: ticks, xLabel: "r* (rows given when the class locks in)" });
+    rList.forEach((r, i) => {
+      const w = 5;
+      if (counts[i]) histSvg.append(sv("rect", { x: hx.X(r) - w - 0.5, y: hx.Y(counts[i]), width: w, height: hx.Y(0) - hx.Y(counts[i]), class: "pc-cr-hbar" }));
+      if (pc[i]) histSvg.append(sv("rect", { x: hx.X(r) + 0.5, y: hx.Y(pc[i]), width: w, height: hx.Y(0) - hx.Y(pc[i]), class: "pc-cr-hbar-post" }));
+    });
+    const mA = median(rsOk), mP = median(postOk);
+    for (const [m, cls] of [[mA, "pc-cr-rstar"], [mP, "pc-cr-rstar-post"]]) {
+      if (isFinite(m)) histSvg.append(sv("line", { x1: hx.X(m), x2: hx.X(m), y1: hx.Y(0), y2: hx.Y(yMax), class: cls }));
+    }
+    const other = data[st.set === "test" ? "main" : "test"];
+    const otherMed = other && !(other instanceof Error) ? median(other.seeds.map((s) => s.r_star).filter((v) => v >= 0)) : NaN;
+    resStats.replaceChildren(
+      h("div", {}, `${d.M} seeds × ${d.N} completions at each r, τ = ${d.tau}, no class given.`),
+      h("div", {}, "median r* (sampling + classifier): ", h("b", {}, fmt(mA, 0)), " rows",
+        h("span", { class: "pc-muted" }, rsOk.length < rs.length ? `  (${rs.length - rsOk.length} never)` : "")),
+      P ? h("div", {}, "median r* from the model's own posterior: ", h("b", {}, fmt(mP, 0)), " rows",
+            h("span", { class: "pc-muted" }, postOk.length < post.length ? `  (${post.length - postOk.length} seeds never reach τ)` : "")) : null,
+      isFinite(otherMed) ? h("div", { class: "pc-muted" },
+        `${st.set === "test" ? "Model's own samples" : "MNIST test digits"}: median r* = ${fmt(otherMed, 0)}.`) : null);
+  }
+
+  const resView = h("div", {},
+    h("div", { class: "pc-row" }, h("span", { class: "pc-label" }, "seeds"), resSetSeg.el),
+    h("div", { class: "pc-label pc-gap" }, Ar(), " averaged over seeds with a 95% bootstrap band (orange), one faint line per seed; the model's posterior p(c* | top r rows) (blue, dashed)"),
+    resSvg,
+    h("div", { class: "pc-label pc-gap" }, "r* over seeds: sampling + classifier (orange) and model's posterior (blue); lines mark the medians"),
+    histSvg,
+    h("div", { class: "pc-gap-sm" }, resStats),
+    h("p", { class: "pc-muted pc-small pc-explain" },
+      "On real test digits the class locks in around rows 12–16, about half way down the strokes, and for one seed it happens " +
+      "within about 4 rows. Blank top rows say almost nothing (", Ar(), " ≈ 0.12 against 0.10 by chance). The model's own posterior " +
+      "tells the same story about 4 rows earlier, because it skips the sampling noise and the classifier's errors. " +
+      "The model's own samples lock in later (median 20), and a few never settle on one class."));
+
+  // ---------------------------------------------------------------- frame
+  const viewSeg = seg([["live", "One sample"], ["exp", "The experiment"], ["res", "Results"]], st.view,
+                      (v) => { if (v !== "live") stop(); st.view = v; draw(); });
+  const placeholder = h("div", { class: "pc-placeholder pc-muted" }, "Loading the experiment's results…");
+  const viewsBox = h("div", { class: "pc-gap" });
+  function draw() {
+    viewSeg.set(st.view);
+    setSeg.set(st.set);
+    resSetSeg.set(st.set);
+    if (st.view === "live") { viewsBox.replaceChildren(liveView); return; }
+    const d = data[st.set];
+    if (!d || d instanceof Error) {
+      placeholder.textContent = d ? `No commit-row results in this bundle (${d.message}). Run experiments/commit_row/export_demo.py and rebuild the site.`
+                                  : "Loading the experiment's results…";
+      viewsBox.replaceChildren(placeholder);
+      return;
+    }
+    if (st.view === "exp") { drawExperiment(d); viewsBox.replaceChildren(expView); }
+    else { drawResults(d); viewsBox.replaceChildren(resView); }
+  }
+  async function load(set) {
+    try {
+      const buf = await source.getBuffer(`commit_row/${set}.json`);
+      data[set] = JSON.parse(new TextDecoder().decode(buf));
+    } catch (err) { data[set] = err; }
+    draw();
+  }
+  if (source) { load("test"); load("main"); }
+  else { data.test = data.main = new Error("no data source"); }
+  sampleBtn.disabled = true;
+  const el = h("div", {}, h("div", {}, h("div", { class: "pc-label" }, "view"), viewSeg.el), viewsBox);
+  draw();
+  return {
+    el, stop, redraw: draw,
+    attach(net) { st.net = net; sampleBtn.disabled = false; },
+  };
+}
+
+// ------------------------------------------------------------------ inpainting
 function inpaintingTab(root, net, examples) {
   // split: row of the dashed line; rows above it are "top", rows from it on are "bottom"
   const st = { idx: 0, keep: "top", split: H / 2, y: examples.labels[0], speed: "normal", job: null };
@@ -2224,7 +2622,7 @@ function inpaintingTab(root, net, examples) {
   return { el, stop, start, set(o) { stop(); Object.assign(st, o); keepSeg.set(st.keep); classSeg.set(st.y); reset(); } };
 }
 
-// ------------------------------------------------------------------ tab 6: kernels in code
+// ------------------------------------------------------------------ kernels in code
 // Every learned tensor of one layer, as model.py builds it: which module, its weight shape, where
 // the kernel sits relative to the output pixel, and the trained values (from the bundle).
 const KWIN = { r0: -4, r1: 3, c0: -4, c1: 4, cell: 15 };
@@ -2450,7 +2848,7 @@ function kernelsTab(root) {
         L.v2h.cout, L.v2h.cin, "out", "in",
         [`self.v2h = nn.Conv2d(c2, c2, 1)   weight ${shape([L.v2h.cout, L.v2h.cin, 1, 1])}`,
          "hp = self.h(h) + self.v2h(shift_down(vp)) + self.h_emb(y)",
-         "shift_down: h at (r, c) gets vp from (r−1, c), so it never sees row r of the vertical stack (tab 3)"],
+         "shift_down: h at (r, c) gets vp from (r−1, c), so it never sees row r of the vertical stack (No leak tab)"],
         placement(null, [{ di: -1, dj: 0, cls: "pc-k-v2h" }])));
       list.push(spatialCard(`g${st.layer}h`, "Horizontal stack · self.h (CausalConv)", L.h,
         [first ? "self.h = CausalConv(cin, c2, 1, r, 0, -r)          # first layer: excludes xᵢ"
@@ -2479,7 +2877,7 @@ function kernelsTab(root) {
         `pass, so ${k * k - L.conv.taps.length} of the ${k * k} taps are parameters that can never matter (the crossed cells, ` +
         "shown as 0 in the numbers). Mask A (layer 1) also hides the centre, so xᵢ cannot see itself; mask B (later layers) keeps " +
         "the centre, which there holds features of earlier pixels only. Each kernel reaches only ${k >> 1} column(s) to the right of xᵢ per row " +
-        "it climbs, so stacking them leaves the blind spot of tabs 1 and 2.";
+        "it climbs, so stacking them leaves the blind spot of the Masked convolution and Blind spot tabs.";
     }
     cards.replaceChildren(...list);
   }
@@ -2500,15 +2898,16 @@ function kernelsTab(root) {
 // ------------------------------------------------------------------ mount
 /**
  * Render the demo into `el`. source: urlSource(...) or the widget's traitlet source.
- * opts.tab: "blind" | "spot" | "shift" | "sample" | "inpaint" | "kernels". Returns {setTab, destroy, tabs}.
+ * opts.tab: "sample" | "spot" | "commit" | "blind" | "shift" | "inpaint" | "kernels" (default "sample"). Returns {setTab, destroy, tabs}.
  */
 export async function mount(el, source, opts = {}) {
   el.replaceChildren();
   const root = h("div", { class: "pc-root" });
   el.append(root);
-  // ids are stable URL keys (?tab=...); "blind" is tab 1 for links made before tab 2 existed
-  const tabDefs = [["blind", "1 · Masked convolution"], ["spot", "2 · Blind spot"], ["shift", "3 · No leak"],
-                   ["sample", "4 · Sampling"], ["inpaint", "5 · Inpainting"], ["kernels", "6 · Kernels in code"]];
+  // ids are stable URL keys (?tab=...); "blind" is the masked-convolution tab, named before "spot" existed.
+  // Order follows the talk: sampling, blind spot, commit row; the rest are extras for questions.
+  const tabDefs = [["sample", "1 · Sampling"], ["spot", "2 · Blind spot"], ["commit", "3 · Deciding the class"],
+                   ["blind", "Masked convolution"], ["shift", "No leak"], ["inpaint", "Inpainting"], ["kernels", "Kernels in code"]];
   const panels = {};
   const tabBtns = tabDefs.map(([id, label]) => h("button", {
     type: "button", role: "tab", "aria-selected": "false", onclick: () => setTab(id),
@@ -2518,7 +2917,9 @@ export async function mount(el, source, opts = {}) {
   const body = h("div", { class: "pc-body" });
   root.append(bar, body, info);
 
-  const tabs = { blind: maskedConvTab(root), spot: blindSpotTab(root), shift: noLeakTab(root), kernels: kernelsTab(root) };
+  const tabs = { blind: maskedConvTab(root), spot: blindSpotTab(root), shift: noLeakTab(root), kernels: kernelsTab(root),
+                 commit: commitRowTab(root, source) };
+  panels.commit = tabs.commit.el;
   panels.blind = tabs.blind.el;
   panels.kernels = tabs.kernels.el;
   panels.spot = tabs.spot.el;
@@ -2540,7 +2941,7 @@ export async function mount(el, source, opts = {}) {
     if (tabs[id] && tabs[id].redraw) tabs[id].redraw();
     if (opts.onTab) opts.onTab(id);
   }
-  setTab(opts.tab || "blind");
+  setTab(tabDefs.some(([id]) => id === opts.tab) ? opts.tab : "sample");
   const mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
   const onScheme = () => { syncTheme(); for (const t of Object.values(tabs)) if (t.redraw) t.redraw(); };
   if (mq) mq.addEventListener("change", onScheme);
@@ -2559,6 +2960,7 @@ export async function mount(el, source, opts = {}) {
     tabs.blind.attach({ gated: net, masked }, examples);
     tabs.kernels.attach({ gated: net, masked });
     tabs.shift.attach(net, examples);
+    tabs.commit.attach(net);
     tabs.sample = samplingTab(root, net);
     panels.sample = tabs.sample.el;
     if (examples) {
@@ -2571,13 +2973,13 @@ export async function mount(el, source, opts = {}) {
     info.textContent = `Model: class-conditional Gated PixelCNN, ${c.layers} layers × ${c.channels} channels, ` +
       `binarized MNIST` + (m ? `, test −log p(x | y) = ${fmt(m.test)} nats (${fmt(m.test / (784 * Math.LN2), 4)} bits/dim), ` +
       `${fmt(m.test_uncond)} nats with no class, after ${m.epoch} epochs.` : ".") +
-      (mk ? ` Tab 1 also runs the original PixelCNN (one masked stack, ${mk.config.layers} layers)` +
+      (mk ? ` The Masked convolution tab also runs the original PixelCNN (one masked stack, ${mk.config.layers} layers)` +
            (mk.metrics ? `, test −log p(x | y) = ${fmt(mk.metrics.test)} nats after ${mk.metrics.epoch} epochs.` : ".")
-         : " No original PixelCNN in this bundle (train runs/masked), so tab 1 shows its architecture only.") +
+         : " No original PixelCNN in this bundle (train runs/masked), so the Masked convolution tab shows its architecture only.") +
       " Runs in your browser.";
     setTab(current);
   } catch (err) {
-    info.textContent = "Could not load the model: " + err.message + ". Tabs 1, 2, 3 and 6 still show the architecture.";
+    info.textContent = "Could not load the model: " + err.message + ". The Blind spot, Masked convolution, No leak and Kernels tabs still show the architecture.";
     info.classList.add("pc-bad");
   }
   return {

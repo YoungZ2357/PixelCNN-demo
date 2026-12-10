@@ -89,7 +89,7 @@ def example_indices(labels, per_class):
 def build_bundle(model, metrics=None, history=None, dtype="float16", per_class=3, data_dir="./data",
                  masked=None):
     """Returns (manifest dict, {path: bytes}). per_class: test images per digit (0 to skip).
-    masked: optional (MaskedPixelCNN, metrics, history), shipped alongside for tab 1."""
+    masked: optional (MaskedPixelCNN, metrics, history), shipped alongside for the masked-convolution tab."""
     blob = _Blob(dtype)
     layers = [{"first": L.first, "v": _conv(blob, L.v), "h": _conv(blob, L.h),
                "v2h": _conv1x1(blob, L.v2h), "h_out": _conv1x1(blob, L.h_out),
